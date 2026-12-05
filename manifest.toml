@@ -78,7 +78,7 @@ kind = "application"
 requires = [
     "ipc.client",
     "ipc.server",
-    "window.create",
+    "window.create", "settings.read",
     "clipboard.read",
     "clipboard.write",
 ]
