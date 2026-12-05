@@ -7,9 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use appcore::prelude::*;
 use appcore::viewkit::event::{EventContext, EventResult, ViewEvent};
 use appcore::viewkit::view::{Constraints, MeasureContext, PaintContext};
+use appcore::{localization::Language, prelude::*};
 use preferences::EditorPreferences;
 
 struct EditApp {
@@ -18,6 +18,7 @@ struct EditApp {
     preferences: EditorPreferenceModel,
     settings_visible: State<bool>,
     launch_name: Option<String>,
+    language: Language,
 }
 
 impl App for EditApp {
@@ -45,25 +46,83 @@ impl App for EditApp {
             preferences,
             settings_visible: State::new(false),
             launch_name,
+            language: Language::current(),
         }
     }
 
     fn window(&self) -> WindowOptions {
-        let name = self
-            .launch_name
-            .clone()
-            .unwrap_or_else(|| self.document.info().display_name);
+        let name = self.launch_name.clone().unwrap_or_else(|| {
+            let info = self.document.info();
+            if info.path.is_none() && info.display_name == "Untitled" {
+                self.language.text("Untitled", "名称未設定").to_owned()
+            } else {
+                info.display_name
+            }
+        });
         WindowOptions::new(format!("{name} — Edit"))
             .size(860.0, 640.0)
             .resizable(true)
     }
 
     fn body(&self, _context: &ViewContext) -> Self::Body {
+        self.editor_window()
+    }
+
+    fn handle_platform_message_with_handles(
+        &mut self,
+        message: &[u8],
+        handles: &mut [appcore::viewkit::platform::PlatformFileHandle],
+    ) -> bool {
+        match appcore::document::decode_open_message(message, handles) {
+            Ok(Some(document)) => {
+                if let Err(error) = self
+                    .document
+                    .open_file(DocumentFile::from_received(document))
+                {
+                    Alert::new().present_error(
+                        self.language.text(
+                            "The document could not be opened.",
+                            "書類を開けませんでした。",
+                        ),
+                        error,
+                    );
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                Alert::new().present_error(
+                    self.language.text(
+                        "The document could not be opened.",
+                        "書類を開けませんでした。",
+                    ),
+                    match self.language {
+                        Language::English => format!("Invalid document delivery: {error:?}"),
+                        Language::Japanese => format!("受け取った書類を処理できません: {error:?}"),
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    fn close_requested(&mut self) -> bool {
+        self.document.request_close_with(request_quit)
+    }
+    fn close_requested_for_window(&mut self, window: WindowId) -> bool {
+        self.document
+            .request_close_with(move || appcore::viewkit::close_window(window))
+    }
+}
+
+impl EditApp {
+    fn editor_window(&self) -> ApplicationMenuBar<EditView> {
         let view = EditView::new(
             self.editor.clone(),
             self.document.clone(),
             self.preferences.clone(),
             self.settings_visible.clone(),
+            self.language,
         );
 
         let open_document = self.document.clone();
@@ -79,107 +138,96 @@ impl App for EditApp {
         let settings_visible = self.settings_visible.clone();
         let view_settings_visible = self.settings_visible.clone();
 
+        let language = self.language;
         ApplicationMenuBar::new(view)
             .menu(
-                ApplicationMenu::new("File")
+                ApplicationMenu::new(language.text("File", "ファイル"))
                     .item(
-                        ApplicationMenuItem::new("Open…", move || open_document.open())
-                            .shortcut(MenuShortcut::command('o', "Ctrl+O")),
+                        ApplicationMenuItem::new(
+                            language.text("Open…", "開く…"),
+                            move || open_document.open(),
+                        )
+                        .shortcut(MenuShortcut::command('o', "Ctrl+O")),
                     )
                     .separator()
                     .item(
-                        ApplicationMenuItem::new("Save", move || {
+                        ApplicationMenuItem::new(language.text("Save", "保存"), move || {
                             let _ = save_document.request_save();
                         })
                         .shortcut(MenuShortcut::command('s', "Ctrl+S")),
                     )
                     .item(
-                        ApplicationMenuItem::new("Save As…", move || save_as_document.save_as())
-                            .shortcut(MenuShortcut::command('s', "Ctrl+Shift+S").shift()),
+                        ApplicationMenuItem::new(
+                            language.text("Save As…", "名前を付けて保存…"),
+                            move || save_as_document.save_as(),
+                        )
+                        .shortcut(MenuShortcut::command('s', "Ctrl+Shift+S").shift()),
                     )
                     .separator()
                     .item(
-                        ApplicationMenuItem::new("Close", request_close_key_window)
-                            .shortcut(MenuShortcut::command('w', "Ctrl+W")),
+                        ApplicationMenuItem::new(
+                            language.text("Close", "閉じる"),
+                            request_close_key_window,
+                        )
+                        .shortcut(MenuShortcut::command('w', "Ctrl+W")),
                     )
                     .separator()
                     .item(
-                        ApplicationMenuItem::new("Quit Edit", request_quit)
-                            .shortcut(MenuShortcut::command('q', "Ctrl+Q")),
+                        ApplicationMenuItem::new(
+                            language.text("Quit Edit", "Editを終了"),
+                            request_quit,
+                        )
+                        .shortcut(MenuShortcut::command('q', "Ctrl+Q")),
                     ),
             )
             .menu(
                 ApplicationMenu::standard_edit()
                     .separator()
                     .item(
-                        ApplicationMenuItem::new("Find…", move || {
-                            let mut state = find_state.borrow_mut();
-                            state.visible = true;
-                            state.request_focus(EditFocus::Find);
-                            find_field.set_focused(true);
-                        })
+                        ApplicationMenuItem::new(
+                            language.text("Find…", "検索…"),
+                            move || {
+                                let mut state = find_state.borrow_mut();
+                                state.visible = true;
+                                state.request_focus(EditFocus::Find);
+                                find_field.set_focused(true);
+                            },
+                        )
                         .shortcut(MenuShortcut::command('f', "Ctrl+F")),
                     )
                     .separator()
                     .item(
-                        ApplicationMenuItem::new("Settings…", move || settings_visible.set(true))
-                            .shortcut(MenuShortcut::command(',', "Ctrl+,")),
+                        ApplicationMenuItem::new(
+                            language.text("Settings…", "設定…"),
+                            move || settings_visible.set(true),
+                        )
+                        .shortcut(MenuShortcut::command(',', "Ctrl+,")),
                     ),
             )
             .menu(
-                ApplicationMenu::new("View")
+                ApplicationMenu::new(language.text("View", "表示"))
                     .item(
-                        ApplicationMenuItem::new("Show Find Bar", move || {
-                            let visible = !show_find_state.borrow().visible;
-                            let mut state = show_find_state.borrow_mut();
-                            state.visible = visible;
-                            state.request_focus(if visible {
-                                EditFocus::Find
-                            } else {
-                                EditFocus::Editor
-                            });
-                            show_find_field.set_focused(visible);
-                        })
+                        ApplicationMenuItem::new(
+                            language.text("Show Find Bar", "検索バーを表示"),
+                            move || {
+                                let visible = !show_find_state.borrow().visible;
+                                let mut state = show_find_state.borrow_mut();
+                                state.visible = visible;
+                                state.request_focus(if visible {
+                                    EditFocus::Find
+                                } else {
+                                    EditFocus::Editor
+                                });
+                                show_find_field.set_focused(visible);
+                            },
+                        )
                         .checked_when(move || find_checked.borrow().visible),
                     )
-                    .item(ApplicationMenuItem::new("Editor Settings…", move || {
-                        view_settings_visible.set(true)
-                    })),
+                    .item(ApplicationMenuItem::new(
+                        language.text("Editor Settings…", "エディタの設定…"),
+                        move || view_settings_visible.set(true),
+                    )),
             )
-    }
-
-    fn handle_platform_message_with_handles(
-        &mut self,
-        message: &[u8],
-        handles: &mut [appcore::viewkit::platform::PlatformFileHandle],
-    ) -> bool {
-        match appcore::document::decode_open_message(message, handles) {
-            Ok(Some(document)) => {
-                if let Err(error) = self
-                    .document
-                    .open_file(DocumentFile::from_received(document))
-                {
-                    Alert::new().present_error("The document could not be opened.", error);
-                }
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                Alert::new().present_error(
-                    "The document could not be opened.",
-                    format!("Invalid document delivery: {error:?}"),
-                );
-                true
-            }
-        }
-    }
-
-    fn close_requested(&mut self) -> bool {
-        self.document.request_close_with(request_quit)
-    }
-    fn close_requested_for_window(&mut self, window: WindowId) -> bool {
-        self.document
-            .request_close_with(move || appcore::viewkit::close_window(window))
     }
 }
 
@@ -268,7 +316,7 @@ impl EditorPreferenceModel {
                 self.save_error.borrow_mut().take();
             }
             Err(error) => {
-                *self.save_error.borrow_mut() = Some(format!("Unable to save settings: {error}"));
+                *self.save_error.borrow_mut() = Some(error.to_string());
             }
         }
     }
@@ -415,6 +463,7 @@ impl FindState {
 }
 
 struct EditView {
+    language: Language,
     editor_state: TextEditorInteractionState,
     editor: Rc<TextEditor>,
     find_field_state: TextFieldInteractionState,
@@ -471,13 +520,16 @@ impl EditView {
         document: DocumentController,
         preferences: EditorPreferenceModel,
         settings_visible: State<bool>,
+        language: Language,
     ) -> Self {
         let find_field_state = TextFieldInteractionState::new();
-        let settings = EditSettingsView::new(preferences.clone(), settings_visible.clone());
+        let settings =
+            EditSettingsView::new(preferences.clone(), settings_visible.clone(), language);
         Self {
+            language,
             editor: Rc::new(
                 TextEditor::with_interaction(editor_state.clone())
-                    .placeholder("Start typing")
+                    .placeholder(language.text("Start typing", "ここに入力"))
                     .monospaced(true)
                     .line_wrap(preferences.line_wrap.get())
                     .font_size(preferences.font_size.get()),
@@ -485,7 +537,7 @@ impl EditView {
             editor_state,
             find_field: Rc::new(
                 TextField::with_interaction(find_field_state.clone())
-                    .placeholder("Find")
+                    .placeholder(language.text("Find", "検索"))
                     .size(TextFieldSize::Small),
             ),
             find_field_state,
@@ -570,30 +622,35 @@ impl EditView {
 
     fn status_bar(&self) -> HStack {
         let document = self.document.info();
-        let mut file_status = document.metadata.file_type.clone();
+        let mut file_status = match document.metadata.file_type.as_str() {
+            "Plain Text" => self.language.text("Plain Text", "プレーンテキスト"),
+            "Shell Script" => self.language.text("Shell Script", "シェルスクリプト"),
+            other => other,
+        }
+        .to_owned();
         if let Some(status) = self.document.status() {
             file_status.push_str("    ");
             file_status.push_str(&status);
         } else if self.document.is_edited() {
-            file_status.push_str("    Edited");
+            file_status.push_str("    ");
+            file_status.push_str(self.language.text("Edited", "編集中"));
         }
         let (lines, characters) = self.editor_state.statistics();
-        let character_label = if characters == 1 {
-            "character"
-        } else {
-            "characters"
+        let character_count = match self.language {
+            Language::English if characters == 1 => format!("{characters} character"),
+            Language::English => format!("{characters} characters"),
+            Language::Japanese => format!("{characters}文字"),
         };
+        let encoding = document.metadata.encoding;
         let statistics = if self.preferences.show_line_count.get() {
-            let line_label = if lines == 1 { "line" } else { "lines" };
-            format!(
-                "{}    {} {}    {} {}",
-                document.metadata.encoding, lines, line_label, characters, character_label
-            )
+            let line_count = match self.language {
+                Language::English if lines == 1 => format!("{lines} line"),
+                Language::English => format!("{lines} lines"),
+                Language::Japanese => format!("{lines}行"),
+            };
+            format!("{encoding}    {line_count}    {character_count}")
         } else {
-            format!(
-                "{}    {} {}",
-                document.metadata.encoding, characters, character_label
-            )
+            format!("{encoding}    {character_count}")
         };
         HStack::new()
             .alignment(StackAlignment::Center)
@@ -627,9 +684,14 @@ impl EditView {
         if state.last_query.is_empty() {
             String::new()
         } else if let Some((current, total)) = state.result {
-            format!("{current} of {total}")
+            match self.language {
+                Language::English => format!("{current} of {total}"),
+                Language::Japanese => format!("{total}件中{current}件目"),
+            }
         } else {
-            "No results".into()
+            self.language
+                .text("No results", "一致する箇所がありません")
+                .into()
         }
     }
 }
@@ -859,6 +921,7 @@ impl View for EditView {
 }
 
 struct EditSettingsView {
+    language: Language,
     page: Rc<SettingsPage<FormSections>>,
     done: ButtonInteractionState,
     toolbar: ActionToolbarState<()>,
@@ -868,7 +931,7 @@ struct EditSettingsView {
 }
 
 impl EditSettingsView {
-    fn new(preferences: EditorPreferenceModel, visible: State<bool>) -> Self {
+    fn new(preferences: EditorPreferenceModel, visible: State<bool>, language: Language) -> Self {
         let font_size = preferences.font_size.get();
         let font_control = HStack::new()
             .gap(StackGap::Medium)
@@ -882,35 +945,47 @@ impl EditSettingsView {
                 Text::metadata(format!("{font_size:.0} pt"))
                     .frame(48.0, Theme::current().layout.control_height),
             );
-        let page = SettingsPage::form("Editor")
-            .subtitle("Choose how documents are displayed while editing.")
+        let page = SettingsPage::form(language.text("Editor", "エディタ"))
+            .subtitle(language.text(
+                "Choose how documents are displayed while editing.",
+                "編集中の書類の表示方法を選びます。",
+            ))
             .section(
-                SettingsSection::new("Text Editing")
+                SettingsSection::new(language.text("Text Editing", "テキスト編集"))
                     .row(
                         SettingsRow::new(
-                            "Line Wrapping",
+                            language.text("Line Wrapping", "行の折り返し"),
                             Switch::new(preferences.line_wrap.binding()),
                         )
                         .compact()
-                        .description("Wrap long lines to the width of the window"),
+                        .description(language.text(
+                            "Wrap long lines to the width of the window",
+                            "長い行をウィンドウの幅で折り返します",
+                        )),
                     )
                     .row(
-                        SettingsRow::new("Text Size", font_control)
+                        SettingsRow::new(language.text("Text Size", "文字サイズ"), font_control)
                             .compact()
-                            .description("Size of document text"),
+                            .description(
+                                language.text("Size of document text", "書類の本文の文字サイズ"),
+                            ),
                     ),
             )
             .section(
-                SettingsSection::new("Status Bar").row(
+                SettingsSection::new(language.text("Status Bar", "ステータスバー")).row(
                     SettingsRow::new(
-                        "Show Line Count",
+                        language.text("Show Line Count", "行数を表示"),
                         Switch::new(preferences.show_line_count.binding()),
                     )
                     .compact()
-                    .description("Show the number of lines in the document footer"),
+                    .description(language.text(
+                        "Show the number of lines in the document footer",
+                        "ステータスバーに書類の行数を表示します",
+                    )),
                 ),
             );
         Self {
+            language,
             page: Rc::new(page),
             done: ButtonInteractionState::new(),
             toolbar: ActionToolbarState::new(),
@@ -923,11 +998,14 @@ impl EditSettingsView {
     fn content(&self) -> VStack {
         let visible = self.visible.clone();
         let actions = ActionToolbar::new(self.toolbar.clone())
-            .title("Settings")
+            .title(self.language.text("Settings", "設定"))
             .trailing(
                 (),
-                Button::with_interaction_and_label(self.done.clone(), "Done")
-                    .on_click(move || visible.set(false)),
+                Button::with_interaction_and_label(
+                    self.done.clone(),
+                    self.language.text("Done", "完了"),
+                )
+                .on_click(move || visible.set(false)),
             );
         let mut content = VStack::new()
             .alignment(StackAlignment::Stretch)
@@ -948,12 +1026,16 @@ impl EditSettingsView {
                     .flex_shrink(1.0),
             );
         if let Some(error) = self.preferences.save_error.borrow().as_ref() {
+            let message = match self.language {
+                Language::English => format!("Unable to save settings: {error}"),
+                Language::Japanese => format!("設定を保存できませんでした: {error}"),
+            };
             content = content.child(
                 Padding::symmetric(
                     Theme::current().spacing.large,
                     Theme::current().spacing.small,
                 )
-                .content(Text::metadata(error.clone()).color(Theme::current().colors.destructive))
+                .content(Text::metadata(message).color(Theme::current().colors.destructive))
                 .layout()
                 .flex_shrink(0.0),
             );
@@ -1114,7 +1196,13 @@ mod tests {
             },
             editor.clone(),
         );
-        let view = EditView::new(editor, document, preference_model, State::new(false));
+        let view = EditView::new(
+            editor,
+            document,
+            preference_model,
+            State::new(false),
+            Language::English,
+        );
         let theme = Theme::LIGHT;
         let mut text_measurer = TextMeasurer::new();
         let mut context = EventContext::new(&theme, &theme.typography, &mut text_measurer);
@@ -1137,6 +1225,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     fn fixture_view() -> EditView {
+        localized_fixture(Language::English)
+    }
+
+    fn localized_fixture(language: Language) -> EditView {
         let editor = TextEditorInteractionState::new();
         editor.set_value("alpha βeta alpha");
         editor.focus();
@@ -1159,7 +1251,7 @@ mod tests {
             },
             editor.clone(),
         );
-        EditView::new(editor, document, model, State::new(false))
+        EditView::new(editor, document, model, State::new(false), language)
     }
 
     fn snapshot(
@@ -1176,6 +1268,79 @@ mod tests {
                 .with_accessibility_nodes(&mut nodes),
         );
         nodes
+    }
+
+    #[test]
+    fn visible_editor_chrome_follows_the_interface_language() {
+        use appcore::viewkit::draw_command::{DisplayList, DrawCommand};
+
+        for (language, file, display, find, no_results, settings, untitled) in [
+            (
+                Language::English,
+                "File",
+                "View",
+                "Find",
+                "No results",
+                "Text Editing",
+                "Untitled — Edit",
+            ),
+            (
+                Language::Japanese,
+                "ファイル",
+                "表示",
+                "検索",
+                "一致する箇所がありません",
+                "テキスト編集",
+                "名称未設定 — Edit",
+            ),
+        ] {
+            let view = localized_fixture(language);
+            let mut app = EditApp {
+                editor: view.editor_state.clone(),
+                document: view.document.clone(),
+                preferences: view.preferences.clone(),
+                settings_visible: view.settings_visible.clone(),
+                launch_name: None,
+                language,
+            };
+            assert_eq!(app.window().title(), untitled);
+            app.launch_name = Some("Untitled.txt".to_owned());
+            assert_eq!(app.window().title(), "Untitled.txt — Edit");
+            view.find_state.borrow_mut().visible = true;
+            view.find_state.borrow_mut().last_query = "absent".to_owned();
+            assert_eq!(view.find_result_label(), no_results);
+            for theme in [Theme::MATERIAL_LIGHT, Theme::MATERIAL_DARK] {
+                let bounds = Rect::new(0.0, 0.0, 420.0, 600.0);
+                let caption = snapshot(&view, bounds, &theme);
+                let search = caption
+                    .iter()
+                    .find(|node| {
+                        node.role == AccessibilityRole::TextField
+                            && node.label.as_deref() == Some(find)
+                    })
+                    .unwrap();
+                assert!(
+                    search.bounds.size.width > 0.0
+                        && search.bounds.origin.x + search.bounds.size.width <= bounds.size.width
+                );
+                let mut text = TextMeasurer::new();
+                let mut list = DisplayList::new();
+                let bar = app.editor_window();
+                bar.paint(
+                    bounds,
+                    &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut text),
+                );
+                for label in [file, display] {
+                    assert!(list.commands().iter().any(|draw| matches!(draw, DrawCommand::DrawText { command } if command.text == label)));
+                }
+                let mut list = DisplayList::new();
+                view.settings.paint(
+                    bounds,
+                    &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut text),
+                );
+                assert!(list.commands().iter().any(|draw| matches!(draw, DrawCommand::DrawText { command } if command.text == settings)));
+            }
+        }
     }
 
     #[test]
