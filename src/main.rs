@@ -60,7 +60,7 @@ impl App for EditApp {
             }
         });
         WindowOptions::new(format!("{name} — Edit"))
-            .size(860.0, 640.0)
+            .size_profile(appcore::viewkit::app::WindowProfile::Document)
             .resizable(true)
     }
 
