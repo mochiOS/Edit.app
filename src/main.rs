@@ -1,3 +1,4 @@
+use appcore::viewkit::theme::component_metrics::editor as ui_size;
 mod preferences;
 mod preview;
 
@@ -937,7 +938,7 @@ impl EditSettingsView {
             .gap(StackGap::Medium)
             .child(
                 Slider::new(preferences.font_size.binding())
-                    .range(10.0..=32.0)
+                    .range(ui_size::MIN_FONT..=ui_size::MAX_FONT)
                     .step(1.0)
                     .frame(Theme::current().layout.range_control_width, Theme::current().layout.control_height),
             )

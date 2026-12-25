@@ -1,3 +1,4 @@
+use appcore::viewkit::theme::component_metrics::editor as ui_size;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -24,7 +25,7 @@ impl Default for EditorPreferences {
         Self {
             line_wrap: true,
             show_line_count: true,
-            font_size: 15.0,
+            font_size: ui_size::BODY_FONT,
         }
     }
 }
@@ -160,8 +161,8 @@ fn parse_font_size(value: &str) -> f32 {
         .parse::<f32>()
         .ok()
         .filter(|value| value.is_finite())
-        .map(|value| value.clamp(10.0, 32.0))
-        .unwrap_or(15.0)
+        .map(|value| value.clamp(ui_size::MIN_FONT, ui_size::MAX_FONT))
+        .unwrap_or(ui_size::BODY_FONT)
 }
 
 fn recover(path: &Path) -> io::Result<()> {
