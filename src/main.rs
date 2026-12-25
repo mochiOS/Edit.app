@@ -939,11 +939,11 @@ impl EditSettingsView {
                 Slider::new(preferences.font_size.binding())
                     .range(10.0..=32.0)
                     .step(1.0)
-                    .frame(220.0, Theme::current().layout.control_height),
+                    .frame(Theme::current().layout.range_control_width, Theme::current().layout.control_height),
             )
             .child(
                 Text::metadata(format!("{font_size:.0} pt"))
-                    .frame(48.0, Theme::current().layout.control_height),
+                    .frame(Theme::current().controls.touch_height, Theme::current().layout.control_height),
             );
         let page = SettingsPage::form(language.text("Editor", "エディタ"))
             .subtitle(language.text(
