@@ -4,7 +4,7 @@ mod line_endings;
 mod preferences;
 mod preview;
 
-use line_endings::LineEndings;
+use line_endings::{LineEndings, SaveError};
 
 use std::cell::{Cell, RefCell};
 #[cfg(test)]
@@ -360,6 +360,20 @@ struct TextContent {
     writes_bom: bool,
 }
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
+fn save_error(error: SaveError) -> String {
+    let language = Language::current();
+    match error {
+        SaveError::TooLarge => language.text(
+            "The file would exceed 64 MiB. Shorten the text before saving.",
+            "保存すると64 MiBを超えます。文章を短くしてから保存してください。",
+        ),
+        SaveError::OutOfMemory => language.text(
+            "Not enough memory to save. Close other applications and try again.",
+            "保存に必要なメモリが不足しています。他のアプリを閉じて、もう一度お試しください。",
+        ),
+    }.to_owned()
+}
+
 struct TextFormat;
 impl DocumentFormat for TextFormat {
     type Content = TextContent;
@@ -388,10 +402,7 @@ impl DocumentFormat for TextFormat {
     fn write(&self, file: &DocumentFile, content: TextContent) -> Result<DocumentMetadata, String> {
         let bytes = content.endings
             .encode(content.text, content.writes_bom, DOCUMENT_LIMIT)
-            .ok_or_else(|| Language::current().text(
-                "The file would exceed 64 MiB. Shorten the text before saving.",
-                "保存すると64 MiBを超えます。文章を短くしてから保存してください。",
-            ).to_owned())?;
+            .map_err(save_error)?;
         file.replace_contents(&bytes).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 Language::current().text(
@@ -436,11 +447,13 @@ fn make_document_controller(
         DocumentIo::new(
             TextFormat,
             move || {
-                Ok(TextContent {
-                    text: snapshot_editor.value(),
-                    writes_bom: snapshot_bom.get(),
-                    endings: snapshot_endings.borrow().clone(),
-                })
+                let endings = snapshot_endings.borrow().clone();
+                let writes_bom = snapshot_bom.get();
+                let breaks = snapshot_editor.statistics().0 - 1;
+                let text = snapshot_editor.with_value(|value| {
+                    endings.snapshot(value, breaks, writes_bom, DOCUMENT_LIMIT)
+                }).map_err(save_error)?;
+                Ok(TextContent { text, writes_bom, endings })
             },
             move |content| {
                 editor.set_value(content.text);
@@ -1174,7 +1187,7 @@ mod tests {
                 let size = text.len() + if bom { 3 } else { 0 };
                 let bytes = endings.encode(normalized.clone(), bom, size).unwrap();
                 assert_eq!(bytes.len(), size);
-                assert!(endings.encode(normalized.clone(), bom, size - 1).is_none());
+                assert_eq!(endings.encode(normalized.clone(), bom, size - 1), Err(SaveError::TooLarge));
             }
         }
     }
