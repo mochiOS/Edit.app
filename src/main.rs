@@ -532,9 +532,7 @@ impl<V: View> View for LayoutBounds<V> {
         event: &ViewEvent,
         context: &mut EventContext<'_>,
     ) -> EventResult {
-        if let Some(record) = &self.bounds {
-            record.set(Some(bounds));
-        }
+        // Event layout can run before ViewKit publishes any focus targets.
         self.content.handle_event(bounds, event, context)
     }
 }
@@ -866,7 +864,14 @@ impl View for EditView {
         if matches!(event, ViewEvent::FocusChanged { focused: true })
             && !self.find_state.borrow().visible
         {
-            context.request_keyboard_focus(self.editor_bounds.get().unwrap_or(bounds));
+            if let Some(editor) = self.editor_bounds.get() {
+                context.request_keyboard_focus(editor);
+            } else {
+                // Activation may precede the first accessibility tree.
+                self.editor_state.focus();
+                self.find_state.borrow_mut().request_focus(EditFocus::Editor);
+                context.request_redraw();
+            }
         }
 
         if matches!(
@@ -1581,6 +1586,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn first_keystroke_after_window_activation_before_layout_reaches_the_document() {
+        use appcore::viewkit::{event::EventDispatcher, platform::PlatformEvent};
+        let view = fixture_view();
+        let theme = Theme::LIGHT;
+        let bounds = Rect::new(0., 0., 360., 320.);
+        let mut dispatcher = EventDispatcher::new();
+        let mut text = TextMeasurer::new();
+        let mut context = EventContext::new(&theme, &theme.typography, &mut text);
+        dispatcher.dispatch(&view, bounds, &PlatformEvent::Focused(false), &mut context);
+        assert!(!view.editor_state.is_focused());
+        dispatcher.dispatch(&view, bounds, &PlatformEvent::Focused(true), &mut context);
+        dispatcher.set_accessibility_nodes(&snapshot(&view, bounds, &theme));
+        let before = view.editor_state.value();
+        dispatcher.dispatch(
+            &view, bounds, &PlatformEvent::TextInput { text: "x".into() }, &mut context,
+        );
+        assert_eq!(view.editor_state.value(), format!("{before}x"));
     }
 
     #[test]
