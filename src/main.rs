@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use appcore::viewkit::theme::component_metrics::editor as ui_size;
 mod line_endings;
 mod preferences;
@@ -1126,7 +1127,7 @@ fn main() -> Result<(), ViewKitError> {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(error) => {
-            eprintln!("Preview failed: {error}");
+            let _ = writeln!(std::io::stderr(), "Preview failed: {error}");
             std::process::exit(1);
         }
     }
