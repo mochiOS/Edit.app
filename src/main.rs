@@ -1,6 +1,9 @@
 use appcore::viewkit::theme::component_metrics::editor as ui_size;
+mod line_endings;
 mod preferences;
 mod preview;
+
+use line_endings::LineEndings;
 
 use std::cell::{Cell, RefCell};
 #[cfg(test)]
@@ -350,6 +353,7 @@ fn file_type_for_path(path: &Path) -> &'static str {
 }
 
 struct TextContent {
+    endings: LineEndings,
     text: String,
     writes_bom: bool,
 }
@@ -375,14 +379,11 @@ impl DocumentFormat for TextFormat {
                 "UTF-8"
             },
         );
-        Ok((TextContent { text, writes_bom }, metadata))
+        let endings = LineEndings::detect(&text);
+        Ok((TextContent { text, writes_bom, endings }, metadata))
     }
     fn write(&self, file: &DocumentFile, content: TextContent) -> Result<DocumentMetadata, String> {
-        let mut bytes = Vec::new();
-        if content.writes_bom {
-            bytes.extend_from_slice(&[0xef, 0xbb, 0xbf]);
-        }
-        bytes.extend_from_slice(content.text.as_bytes());
+        let bytes = content.endings.encode(content.text, content.writes_bom);
         file.replace_contents(&bytes)
             .map_err(|error| error.to_string())?;
         Ok(DocumentMetadata::new(
@@ -410,6 +411,8 @@ fn make_document_controller(
     let fallback_editor = editor.clone();
     let snapshot_editor = editor.clone();
     let snapshot_bom = writes_bom.clone();
+    let endings = Rc::new(RefCell::new(LineEndings::default()));
+    let snapshot_endings = endings.clone();
     DocumentController::new_background(
         info,
         None,
@@ -420,11 +423,13 @@ fn make_document_controller(
                 Ok(TextContent {
                     text: snapshot_editor.value(),
                     writes_bom: snapshot_bom.get(),
+                    endings: snapshot_endings.borrow().clone(),
                 })
             },
             move |content| {
                 editor.set_value(content.text);
                 writes_bom.set(content.writes_bom);
+                endings.replace(content.endings);
             },
         ),
     )
@@ -1179,6 +1184,7 @@ mod tests {
                 TextContent {
                     text: "new\ntext".into(),
                     writes_bom: true,
+                    endings: LineEndings::default(),
                 },
             )
             .unwrap();
@@ -1189,6 +1195,24 @@ mod tests {
             0o640
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn editor_round_trip_preserves_each_documents_line_endings() {
+        let path = std::env::temp_dir().join(format!("edit-eol-{}.txt", std::process::id()));
+        let editor = TextEditorInteractionState::new();
+        for source in ["", "\n", "a\r\nb\r\n", "\u{feff}日本語\r\ntext", "a\rb\r", "\na\rb\r\nc"] {
+            fs::write(&path, source).unwrap();
+            let file = DocumentFile::open(&path).unwrap();
+            let (mut content, _) = TextFormat.read(&file).unwrap();
+            editor.set_value(content.text);
+            content.text = editor.value();
+            TextFormat.write(&file, content).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        }
+        fs::remove_file(path).unwrap();
+        let endings = LineEndings::detect("a\r\nb");
+        assert_eq!(endings.encode("a\nb\nc".into(), false), b"a\r\nb\r\nc");
     }
 
     #[test]
