@@ -55,14 +55,15 @@ impl App for EditApp {
     }
 
     fn window(&self) -> WindowOptions {
-        let name = self.launch_name.clone().unwrap_or_else(|| {
-            let info = self.document.info();
-            if info.path.is_none() && info.display_name == "Untitled" {
-                self.language.text("Untitled", "名称未設定").to_owned()
-            } else {
-                info.display_name
-            }
-        });
+        let info = self.document.info();
+        let name = if info.path.is_none() && info.display_name == "Untitled" {
+            self.launch_name
+                .as_deref()
+                .filter(|_| self.document.is_busy())
+                .unwrap_or_else(|| self.language.text("Untitled", "名称未設定"))
+        } else {
+            &info.display_name
+        };
         WindowOptions::new(format!("{name} — Edit"))
             .size_profile(appcore::viewkit::app::WindowProfile::Document)
             .resizable(true)
@@ -1360,7 +1361,8 @@ mod tests {
             };
             assert_eq!(app.window().title(), untitled);
             app.launch_name = Some("Untitled.txt".to_owned());
-            assert_eq!(app.window().title(), "Untitled.txt — Edit");
+            // A failed launch must not leave the original name on an empty buffer.
+            assert_eq!(app.window().title(), untitled);
             view.find_state.borrow_mut().visible = true;
             view.find_state.borrow_mut().last_query = "absent".to_owned();
             assert_eq!(view.find_result_label(), no_results);
