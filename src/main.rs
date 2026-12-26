@@ -926,6 +926,11 @@ impl View for EditView {
         }
 
         let revision = self.editor_state.revision();
+        let selected_hit = || {
+            let state = self.find_state.borrow();
+            state.visible && state.result.is_some() && state.selected_hit == self.editor_state.selection()
+        };
+        let was_selected = selected_hit();
         let result = self
             .content(context.theme())
             .handle_event(bounds, event, context);
@@ -933,6 +938,8 @@ impl View for EditView {
             let query = self.find_field_state.value();
             if query != self.find_state.borrow().last_query {
                 self.update_find_result(false, true);
+                context.request_redraw();
+            } else if was_selected != selected_hit() {
                 context.request_redraw();
             }
         }
@@ -1413,6 +1420,12 @@ mod tests {
             &mut context,
         );
         assert_eq!(view.find_state.borrow().result, Some((2, 2)));
+        let label = view.find_result_label();
+        let selected = view.editor_state.selection();
+        view.editor_state.set_selection(0..0);
+        assert_ne!(view.find_result_label(), label);
+        view.editor_state.set_selection(selected);
+        assert_eq!(view.find_result_label(), label);
         view.handle_event(
             bounds,
             &ViewEvent::KeyPressed {
