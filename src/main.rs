@@ -309,6 +309,7 @@ impl EditorPreferenceModel {
     fn persist_if_changed(&self) {
         let preferences = self.snapshot();
         if *self.persisted.borrow() == preferences {
+            self.save_error.borrow_mut().take();
             return;
         }
         match preferences.save() {
@@ -453,6 +454,9 @@ struct FindState {
     visible: bool,
     last_query: String,
     result: Option<(usize, usize)>,
+    revision: u64,
+    selected_hit: std::ops::Range<usize>,
+    total: usize,
     focus_after_layout: Option<EditFocus>,
     focus_bounds: Option<Rect>,
 }
@@ -614,7 +618,9 @@ impl EditView {
     }
 
     fn redraw_status(&self, context: &mut EventContext<'_>) {
-        if let Some(bounds) = self.footer_bounds.get() {
+        if self.find_state.borrow().visible {
+            context.request_redraw();
+        } else if let Some(bounds) = self.footer_bounds.get() {
             context.request_redraw_in(bounds);
         } else {
             context.request_redraw();
@@ -678,16 +684,33 @@ impl EditView {
         let mut state = self.find_state.borrow_mut();
         state.last_query = query;
         state.result = result;
+        state.total = result.map_or(0, |(_, total)| total);
+        state.selected_hit = self.editor_state.selection();
+        state.revision = self.editor_state.revision();
     }
 
     fn find_result_label(&self) -> String {
-        let state = self.find_state.borrow();
+        let mut state = self.find_state.borrow_mut();
+        let revision = self.editor_state.revision();
+        if revision != state.revision {
+            state.result = None;
+            state.total = self.editor_state.match_count(&state.last_query);
+            state.revision = revision;
+        }
         if state.last_query.is_empty() {
             String::new()
-        } else if let Some((current, total)) = state.result {
+        } else if let Some((current, total)) = state.result
+            && self.editor_state.selection() == state.selected_hit
+        {
             match self.language {
                 Language::English => format!("{current} of {total}"),
                 Language::Japanese => format!("{total}件中{current}件目"),
+            }
+        } else if state.total > 0 {
+            match self.language {
+                Language::English if state.total == 1 => "1 match".into(),
+                Language::English => format!("{} matches", state.total),
+                Language::Japanese => format!("{}件", state.total),
             }
         } else {
             self.language
@@ -1342,6 +1365,18 @@ mod tests {
                 assert!(list.commands().iter().any(|draw| matches!(draw, DrawCommand::DrawText { command } if command.text == settings)));
             }
         }
+    }
+
+    #[test]
+    fn editing_with_search_open_recounts_without_selecting_text() {
+        let view = localized_fixture(Language::Japanese);
+        view.find_state.borrow_mut().last_query = "春".into();
+        view.editor_state.set_value("春夏春");
+        view.editor_state.set_selection(3..6);
+        assert_eq!(view.find_result_label(), "2件");
+        assert_eq!(view.editor_state.selection(), 3..6);
+        view.editor_state.set_value("冬");
+        assert_eq!(view.find_result_label(), "一致する箇所がありません");
     }
 
     #[test]
