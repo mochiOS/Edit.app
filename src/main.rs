@@ -391,8 +391,16 @@ impl DocumentFormat for TextFormat {
                 "The file would exceed 64 MiB. Shorten the text before saving.",
                 "保存すると64 MiBを超えます。文章を短くしてから保存してください。",
             ).to_owned())?;
-        file.replace_contents(&bytes)
-            .map_err(|error| error.to_string())?;
+        file.replace_contents(&bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Language::current().text(
+                    "The save destination is no longer available. Use Save As to keep your changes.",
+                    "保存先が見つかりません。「名前を付けて保存」で変更を保存してください。",
+                ).to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
         Ok(DocumentMetadata::new(
             file_type_for_path(file.path()),
             if content.writes_bom {
