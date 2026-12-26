@@ -358,13 +358,14 @@ struct TextContent {
     text: String,
     writes_bom: bool,
 }
+const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 struct TextFormat;
 impl DocumentFormat for TextFormat {
     type Content = TextContent;
     fn read(&self, file: &DocumentFile) -> Result<(TextContent, DocumentMetadata), String> {
         // Application limit, not an OS-wide document size specification.
         let mut bytes = file
-            .read_limited(64 * 1024 * 1024)
+            .read_limited(DOCUMENT_LIMIT)
             .map_err(|error| error.to_string())?;
         let writes_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
         if writes_bom {
@@ -384,7 +385,12 @@ impl DocumentFormat for TextFormat {
         Ok((TextContent { text, writes_bom, endings }, metadata))
     }
     fn write(&self, file: &DocumentFile, content: TextContent) -> Result<DocumentMetadata, String> {
-        let bytes = content.endings.encode(content.text, content.writes_bom);
+        let bytes = content.endings
+            .encode(content.text, content.writes_bom, DOCUMENT_LIMIT)
+            .ok_or_else(|| Language::current().text(
+                "The file would exceed 64 MiB. Shorten the text before saving.",
+                "保存すると64 MiBを超えます。文章を短くしてから保存してください。",
+            ).to_owned())?;
         file.replace_contents(&bytes)
             .map_err(|error| error.to_string())?;
         Ok(DocumentMetadata::new(
@@ -1146,6 +1152,20 @@ mod tests {
     }
 
     #[test]
+    fn save_limit_counts_encoded_bytes_before_writing() {
+        for text in ["a\nb", "a\r\nb", "a\rb", "あ\r\nb\nc"] {
+            let endings = LineEndings::detect(text);
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            for bom in [false, true] {
+                let size = text.len() + if bom { 3 } else { 0 };
+                let bytes = endings.encode(normalized.clone(), bom, size).unwrap();
+                assert_eq!(bytes.len(), size);
+                assert!(endings.encode(normalized.clone(), bom, size - 1).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn background_text_format_preserves_bom_and_rejects_invalid_utf8() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1213,7 +1233,7 @@ mod tests {
         }
         fs::remove_file(path).unwrap();
         let endings = LineEndings::detect("a\r\nb");
-        assert_eq!(endings.encode("a\nb\nc".into(), false), b"a\r\nb\r\nc");
+        assert_eq!(endings.encode("a\nb\nc".into(), false, DOCUMENT_LIMIT).unwrap(), b"a\r\nb\r\nc");
     }
 
     #[test]

@@ -43,11 +43,34 @@ impl LineEndings {
         }
     }
 
-    pub(super) fn encode(&self, text: String, bom: bool) -> Vec<u8> {
-        if !bom && self.first == Ending::Lf && self.mixed.is_none() {
-            return text.into_bytes();
+    fn at(&self, index: usize) -> Ending {
+        self.mixed
+            .as_ref()
+            .and_then(|v| v.get(index))
+            .copied()
+            .unwrap_or(self.first)
+    }
+
+    pub(super) fn encode(&self, text: String, bom: bool, limit: usize) -> Option<Vec<u8>> {
+        let mut size = text.len() + if bom { 3 } else { 0 };
+        if size > limit {
+            return None;
         }
-        let mut bytes = Vec::with_capacity(text.len() + 3);
+        if self.first == Ending::CrLf || self.mixed.is_some() {
+            let breaks = text.bytes().filter(|&b| b == b'\n').count();
+            size += if self.mixed.is_some() {
+                (0..breaks).filter(|&i| self.at(i) == Ending::CrLf).count()
+            } else {
+                breaks
+            };
+            if size > limit {
+                return None;
+            }
+        }
+        if !bom && self.first == Ending::Lf && self.mixed.is_none() {
+            return Some(text.into_bytes());
+        }
+        let mut bytes = Vec::with_capacity(size);
         if bom {
             bytes.extend_from_slice(b"\xef\xbb\xbf");
         }
@@ -58,18 +81,12 @@ impl LineEndings {
             };
             bytes.extend_from_slice(body.as_bytes());
             // Keep mixed endings by break position. Additional breaks follow the first.
-            let end = self
-                .mixed
-                .as_ref()
-                .and_then(|v| v.get(index))
-                .copied()
-                .unwrap_or(self.first);
-            bytes.extend_from_slice(match end {
+            bytes.extend_from_slice(match self.at(index) {
                 Ending::Lf => b"\n",
                 Ending::CrLf => b"\r\n",
                 Ending::Cr => b"\r",
             });
         }
-        bytes
+        Some(bytes)
     }
 }
