@@ -374,7 +374,17 @@ fn save_error(error: SaveError) -> String {
     }.to_owned()
 }
 
-struct TextFormat;
+#[derive(Default)]
+struct TextFormat {
+    baseline: std::sync::Mutex<Option<(PathBuf, Vec<u8>)>>,
+}
+
+fn conflict_message() -> String {
+    Language::current().text(
+        "The document changed elsewhere. Use Save As to keep both versions.",
+        "別の場所で変更されています。「名前を付けて保存」で両方の内容を残せます。",
+    ).to_owned()
+}
 impl DocumentFormat for TextFormat {
     type Content = TextContent;
     fn read(&self, file: &DocumentFile) -> Result<(TextContent, DocumentMetadata), String> {
@@ -382,6 +392,7 @@ impl DocumentFormat for TextFormat {
         let mut bytes = file
             .read_limited(DOCUMENT_LIMIT)
             .map_err(|error| error.to_string())?;
+        let original = bytes.clone();
         let writes_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
         if writes_bom {
             bytes.drain(..3);
@@ -397,13 +408,24 @@ impl DocumentFormat for TextFormat {
             },
         );
         let endings = LineEndings::detect(&text);
+        *self.baseline.lock().unwrap() = Some((file.path().to_owned(), original));
         Ok((TextContent { text, writes_bom, endings }, metadata))
     }
     fn write(&self, file: &DocumentFile, content: TextContent) -> Result<DocumentMetadata, String> {
         let bytes = content.endings
             .encode(content.text, content.writes_bom, DOCUMENT_LIMIT)
             .map_err(save_error)?;
+        let mut previous = self.baseline.lock().unwrap();
+        if let Some((path, expected)) = previous.as_ref()
+            && path == file.path()
+            && file.read_limited(DOCUMENT_LIMIT).as_deref().ok() != Some(expected.as_slice())
+        {
+            return Err(conflict_message());
+        }
         file.replace_contents(&bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return conflict_message();
+            }
             if error.kind() == std::io::ErrorKind::NotFound {
                 Language::current().text(
                     "The save destination is no longer available. Use Save As to keep your changes.",
@@ -413,6 +435,7 @@ impl DocumentFormat for TextFormat {
                 error.to_string()
             }
         })?;
+        *previous = Some((file.path().to_owned(), bytes));
         Ok(DocumentMetadata::new(
             file_type_for_path(file.path()),
             if content.writes_bom {
@@ -445,7 +468,7 @@ fn make_document_controller(
         None,
         move || revision_editor.revision(),
         DocumentIo::new(
-            TextFormat,
+            TextFormat::default(),
             move || {
                 let endings = snapshot_endings.borrow().clone();
                 let writes_bom = snapshot_bom.get();
@@ -1202,12 +1225,26 @@ mod tests {
             std::env::temp_dir().join(format!("edit-format-{}-{nonce}.txt", std::process::id()));
         fs::write(&path, b"\xef\xbb\xbfhello").unwrap();
         let file = DocumentFile::open(&path).unwrap();
-        let (content, metadata) = TextFormat.read(&file).unwrap();
+        let (content, metadata) = TextFormat::default().read(&file).unwrap();
         assert_eq!(content.text, "hello");
         assert!(content.writes_bom);
         assert_eq!(metadata.encoding, "UTF-8 with BOM");
         file.replace_contents(&[0xff, 0xfe]).unwrap();
-        assert!(TextFormat.read(&file).is_err());
+        assert!(TextFormat::default().read(&file).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn external_in_place_edit_keeps_both_versions_available() {
+        let path = std::env::temp_dir().join(format!("edit-conflict-{}", std::process::id()));
+        fs::write(&path, "first").unwrap();
+        let format = TextFormat::default();
+        let file = DocumentFile::open(&path).unwrap();
+        let (mut draft, _) = format.read(&file).unwrap();
+        draft.text = "local".into();
+        fs::write(&path, "other").unwrap();
+        assert!(format.write(&file, draft).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other");
         fs::remove_file(path).unwrap();
     }
 
@@ -1226,7 +1263,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
 
-        TextFormat
+        TextFormat::default()
             .write(
                 &DocumentFile::create(&path).unwrap(),
                 TextContent {
@@ -1252,10 +1289,10 @@ mod tests {
         for source in ["", "\n", "a\r\nb\r\n", "\u{feff}日本語\r\ntext", "a\rb\r", "\na\rb\r\nc"] {
             fs::write(&path, source).unwrap();
             let file = DocumentFile::open(&path).unwrap();
-            let (mut content, _) = TextFormat.read(&file).unwrap();
+            let (mut content, _) = TextFormat::default().read(&file).unwrap();
             editor.set_value(content.text);
             content.text = editor.value();
-            TextFormat.write(&file, content).unwrap();
+            TextFormat::default().write(&file, content).unwrap();
             assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
         }
         fs::remove_file(path).unwrap();
