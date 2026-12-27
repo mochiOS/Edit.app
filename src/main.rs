@@ -2,6 +2,7 @@ use std::io::Write as _;
 use appcore::viewkit::theme::component_metrics::editor as ui_size;
 mod line_endings;
 mod preferences;
+mod recovery;
 mod preview;
 
 use line_endings::{LineEndings, SaveError};
@@ -18,6 +19,7 @@ use appcore::{localization::Language, prelude::*};
 use preferences::EditorPreferences;
 
 struct EditApp {
+    recovery: Option<Rc<recovery::Recovery>>,
     editor: TextEditorInteractionState,
     document: DocumentController,
     preferences: EditorPreferenceModel,
@@ -42,10 +44,15 @@ impl App for EditApp {
         }
         let preferences = EditorPreferenceModel::load();
         let document = make_document_controller(document, editor.clone());
+        let recovery = recovery::Recovery::start(startup_path.is_none()).map(|(session, draft)| {
+            if let Some(text) = draft { editor.set_value(text); }
+            Rc::new(session)
+        });
         if let Some(path) = startup_path {
             document.open_path(path);
         }
         Self {
+            recovery,
             editor,
             document,
             preferences,
@@ -113,17 +120,26 @@ impl App for EditApp {
     }
 
     fn close_requested(&mut self) -> bool {
-        self.document.request_close_with(request_quit)
+        self.close_with(request_quit)
     }
     fn close_requested_for_window(&mut self, window: WindowId) -> bool {
-        self.document
-            .request_close_with(move || appcore::viewkit::close_window(window))
+        self.close_with(move || appcore::viewkit::close_window(window))
     }
 }
 
 impl EditApp {
+    fn close_with(&self, action: impl Fn() + 'static) -> bool {
+        let recovery = self.recovery.clone();
+        let approved = self.document.request_close_with(move || {
+            if let Some(session) = &recovery { session.close(); }
+            action();
+        });
+        if approved && let Some(session) = &self.recovery { session.close(); }
+        approved
+    }
+
     fn editor_window(&self) -> ApplicationMenuBar<EditView> {
-        let view = EditView::new(
+        let mut view = EditView::new(
             self.editor.clone(),
             self.document.clone(),
             self.preferences.clone(),
@@ -131,6 +147,7 @@ impl EditApp {
             self.language,
         );
 
+        view.recovery = self.recovery.clone();
         let open_document = self.document.clone();
         let save_document = self.document.clone();
         let save_as_document = self.document.clone();
@@ -525,6 +542,7 @@ impl FindState {
 }
 
 struct EditView {
+    recovery: Option<Rc<recovery::Recovery>>,
     language: Language,
     editor_state: TextEditorInteractionState,
     editor: Rc<TextEditor>,
@@ -587,6 +605,7 @@ impl EditView {
             EditSettingsView::new(preferences.clone(), settings_visible.clone(), language);
         Self {
             language,
+            recovery: None,
             editor: Rc::new(
                 TextEditor::with_interaction(editor_state.clone())
                     .placeholder(language.text("Start typing", "ここに入力"))
@@ -697,6 +716,11 @@ impl EditView {
             file_status.push_str("    ");
             file_status.push_str(self.language.text("Edited", "編集中"));
         }
+        if self.document.is_edited() {
+            let status = self.recovery.as_ref().map(|r| r.status(self.language))
+                .unwrap_or(self.language.text("Recovery unavailable", "下書きの自動復元は無効です"));
+            if !status.is_empty() { file_status.push_str("    "); file_status.push_str(status); }
+        }
         let (lines, characters) = self.editor_state.statistics();
         let character_count = match self.language {
             Language::English if characters == 1 => format!("{characters} character"),
@@ -781,6 +805,9 @@ impl View for EditView {
     }
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
+        if let Some(session) = &self.recovery {
+            session.observe(&self.editor_state, self.document.is_edited());
+        }
         if self.settings_visible.get() {
             self.settings.paint(bounds, context);
             if self.document.is_presenting() {
@@ -1436,6 +1463,7 @@ mod tests {
         ] {
             let view = localized_fixture(language);
             let mut app = EditApp {
+                recovery: None,
                 editor: view.editor_state.clone(),
                 document: view.document.clone(),
                 preferences: view.preferences.clone(),

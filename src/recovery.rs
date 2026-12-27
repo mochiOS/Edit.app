@@ -1,0 +1,269 @@
+//! Recover text as an untitled document. Never persist a file authority or
+//! reopen a pathname. Only the writer of a checkpoint can replace or clear it.
+use std::{
+    cell::Cell,
+    io,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+const LIMIT: usize = 8 * 1024 * 1024;
+const NAME: &str = "draft-v1";
+
+#[cfg(target_os = "mochios")]
+struct Store;
+#[cfg(target_os = "mochios")]
+impl Store {
+    fn load(&self) -> io::Result<Option<Vec<u8>>> {
+        appcore::ApplicationData::open()?.read(NAME, LIMIT)
+    }
+    fn swap(&self, expected: Option<&[u8]>, next: &[u8]) -> io::Result<bool> {
+        appcore::ApplicationData::open()?.replace_if_unchanged(NAME, LIMIT, expected, next)
+    }
+}
+
+#[cfg(not(target_os = "mochios"))]
+struct Store(std::path::PathBuf);
+#[cfg(not(target_os = "mochios"))]
+impl Store {
+    fn load(&self) -> io::Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        match std::fs::File::open(self.0.join(NAME)) {
+            Ok(f) => {
+                let mut bytes = Vec::new();
+                f.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() > LIMIT {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(Some(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn swap(&self, expected: Option<&[u8]>, next: &[u8]) -> io::Result<bool> {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.0)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.0.join("recovery.lock"))?;
+        lock.lock()?;
+        if self.load()?.as_deref() != expected {
+            return Ok(false);
+        }
+        let temp = self.0.join(format!(".draft-{}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| {
+            file.write_all(next)?;
+            file.sync_all()?;
+            fs::rename(&temp, self.0.join(NAME))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result.map(|_| true)
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    text: Option<Vec<u8>>,
+    closing: bool,
+}
+#[derive(Default)]
+struct Queue {
+    pending: Mutex<Pending>,
+    wake: Condvar,
+    failed: AtomicBool,
+}
+pub struct Recovery {
+    queue: Arc<Queue>,
+    worker: std::cell::RefCell<Option<thread::JoinHandle<()>>>,
+    last: Cell<Option<(u64, bool)>>,
+    restored: Cell<bool>,
+}
+impl Recovery {
+    pub fn start(allow_restore: bool) -> Option<(Self, Option<String>)> {
+        #[cfg(target_os = "mochios")]
+        let store = Store;
+        #[cfg(not(target_os = "mochios"))]
+        let store = Store(
+            std::path::PathBuf::from(std::env::var_os("MOCHIOS_PREVIEW_CONFIG_ROOT")?).join("edit"),
+        );
+        Self::open(store, allow_restore).ok()
+    }
+    fn open(store: Store, allow_restore: bool) -> io::Result<(Self, Option<String>)> {
+        let mut previous = store.load()?;
+        let occupied = previous.as_ref().is_some_and(|v| !v.is_empty());
+        if occupied && !allow_restore {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let draft = if occupied {
+            Some(
+                String::from_utf8(previous.clone().unwrap())
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
+            )
+        } else {
+            None
+        };
+        let queue = Arc::new(Queue::default());
+        let q = queue.clone();
+        let worker = thread::Builder::new().name("draft".into()).spawn(move || {
+            loop {
+                let mut state = q.pending.lock().unwrap();
+                while state.text.is_none() && !state.closing {
+                    state = q.wake.wait(state).unwrap();
+                }
+                if !state.closing {
+                    state = q
+                        .wake
+                        .wait_timeout_while(state, Duration::from_millis(450), |s| !s.closing)
+                        .unwrap()
+                        .0;
+                }
+                let closing = state.closing;
+                let next = if closing {
+                    Vec::new()
+                } else {
+                    state.text.take().unwrap()
+                };
+                drop(state);
+                if previous.as_deref().unwrap_or_default() != next {
+                    let saved = store.swap(previous.as_deref(), &next).unwrap_or(false);
+                    if saved {
+                        previous = Some(next);
+                    }
+                    q.failed.store(!saved, Ordering::Relaxed);
+                }
+                if closing {
+                    break;
+                }
+            }
+        })?;
+        Ok((
+            Self {
+                queue,
+                worker: std::cell::RefCell::new(Some(worker)),
+                last: Cell::new(None),
+                restored: Cell::new(occupied),
+            },
+            draft,
+        ))
+    }
+    pub fn observe(&self, editor: &super::TextEditorInteractionState, dirty: bool) {
+        let key = (editor.revision(), dirty);
+        if self.last.replace(Some(key)) == Some(key) {
+            return;
+        }
+        if !dirty {
+            self.restored.set(false);
+        }
+        let next = if dirty {
+            editor.with_value(|v| (v.len() <= LIMIT).then(|| v.as_bytes().to_vec()))
+        } else {
+            Some(Vec::new())
+        };
+        let Some(bytes) = next else {
+            self.queue.failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        self.submit(bytes);
+    }
+    fn submit(&self, bytes: Vec<u8>) {
+        self.queue.pending.lock().unwrap().text = Some(bytes);
+        self.queue.wake.notify_one();
+    }
+    pub fn status(&self, lang: super::Language) -> &'static str {
+        if self.queue.failed.load(Ordering::Relaxed) {
+            lang.text("Recovery unavailable", "復元用コピーを保存できません")
+        } else if self.restored.get() {
+            lang.text(
+                "Recovered draft · Save As",
+                "下書きを復元しました。名前を付けて保存してください",
+            )
+        } else {
+            ""
+        }
+    }
+    pub fn close(&self) {
+        self.queue.pending.lock().unwrap().closing = true;
+        self.queue.wake.notify_one();
+        if let Some(worker) = self.worker.borrow_mut().take() {
+            let _ = worker.join();
+        }
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn killed_writer_recovers_the_last_published_text() {
+        const CHILD: &str = "EDIT_RECOVERY_TEST_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let (session, _) = Recovery::open(Store(path.into()), true).unwrap();
+            session.submit("古い".as_bytes().to_vec());
+            session.submit("新しい下書き".as_bytes().to_vec());
+            std::thread::sleep(Duration::from_secs(10));
+            session.close();
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("edit-crash-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("recovery::tests::killed_writer_recovers_the_last_published_text")
+            .env(CHILD, &dir)
+            .spawn()
+            .unwrap();
+        let store = Store(dir.clone());
+        for _ in 0..100 {
+            if store.load().unwrap().as_deref() == Some("新しい下書き".as_bytes()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (session, text) = Recovery::open(Store(dir.clone()), true).unwrap();
+        assert_eq!(text.as_deref(), Some("新しい下書き"));
+        session.close();
+        assert!(store.load().unwrap().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn recover_as_untitled_and_only_clear_owned_data() {
+        let dir = std::env::temp_dir().join(format!("edit-recovery-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store(dir.clone());
+        let text = "下書き".as_bytes();
+        assert!(store.swap(None, text).unwrap());
+        assert!(Recovery::open(Store(dir.clone()), false).is_err());
+        let (session, draft) = Recovery::open(Store(dir.clone()), true).unwrap();
+        assert_eq!(draft.as_deref(), Some("下書き"));
+        assert!(store.swap(Some(text), b"newer").unwrap());
+        session.close();
+        assert_eq!(store.load().unwrap().unwrap(), b"newer");
+        let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
+        session.close();
+        assert!(store.load().unwrap().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
