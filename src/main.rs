@@ -402,6 +402,44 @@ fn conflict_message() -> String {
         "別の場所で変更されています。「名前を付けて保存」で両方の内容を残せます。",
     ).to_owned()
 }
+fn check_original(expected: &[u8], current: std::io::Result<Vec<u8>>) -> Result<(), String> {
+    match current {
+        Ok(bytes) if bytes == expected => Ok(()),
+        Ok(_) => Err(conflict_message()),
+        Err(_) => Err(Language::current().text(
+            "Could not check the original file. Use Save As to keep your changes.",
+            "元のファイルを確認できません。「名前を付けて保存」で変更を残してください。",
+        ).to_owned()),
+    }
+}
+
+fn save_io_error(error: std::io::Error) -> String {
+    use std::io::ErrorKind;
+    let language = Language::current();
+    match error.kind() {
+        ErrorKind::WouldBlock => language.text(
+            "The file may have changed or be in use. Use Save As to keep your changes.",
+            "ファイルが変更されたか、使用中です。「名前を付けて保存」で変更を残してください。",
+        ),
+        ErrorKind::NotFound => language.text(
+            "The save destination is no longer available. Use Save As to keep your changes.",
+            "保存先が見つかりません。「名前を付けて保存」で変更を保存してください。",
+        ),
+        ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied => language.text(
+            "You cannot write here. Use Save As to choose another location.",
+            "この場所には書き込めません。「名前を付けて保存」で別の保存先を選んでください。",
+        ),
+        ErrorKind::StorageFull => language.text(
+            "The drive is full. Free up space or save to another drive.",
+            "空き容量が足りません。空きを増やすか、別のドライブに保存してください。",
+        ),
+        _ => return format!("{} ({error})", language.text(
+            "Could not confirm the save. Keep the document open and save a copy elsewhere.",
+            "保存を確認できません。書類を閉じずに、別の場所にコピーを保存してください。",
+        )),
+    }.to_owned()
+}
+
 impl DocumentFormat for TextFormat {
     type Content = TextContent;
     fn read(&self, file: &DocumentFile) -> Result<(TextContent, DocumentMetadata), String> {
@@ -435,23 +473,10 @@ impl DocumentFormat for TextFormat {
         let mut previous = self.baseline.lock().unwrap();
         if let Some((path, expected)) = previous.as_ref()
             && path == file.path()
-            && file.read_limited(DOCUMENT_LIMIT).as_deref().ok() != Some(expected.as_slice())
         {
-            return Err(conflict_message());
+            check_original(expected, file.read_limited(DOCUMENT_LIMIT))?;
         }
-        file.replace_contents(&bytes).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return conflict_message();
-            }
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Language::current().text(
-                    "The save destination is no longer available. Use Save As to keep your changes.",
-                    "保存先が見つかりません。「名前を付けて保存」で変更を保存してください。",
-                ).to_owned()
-            } else {
-                error.to_string()
-            }
-        })?;
+        file.replace_contents(&bytes).map_err(save_io_error)?;
         *previous = Some((file.path().to_owned(), bytes));
         Ok(DocumentMetadata::new(
             file_type_for_path(file.path()),
@@ -1259,6 +1284,20 @@ mod tests {
         file.replace_contents(&[0xff, 0xfe]).unwrap();
         assert!(TextFormat::default().read(&file).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_original_read_is_not_an_external_edit() {
+        use std::io::ErrorKind;
+        assert!(check_original(b"original", Ok(b"original".to_vec())).is_ok());
+        assert_eq!(check_original(b"original", Ok(b"changed".to_vec())), Err(conflict_message()));
+        let read_error = check_original(b"original", Err(ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_ne!(read_error, conflict_message());
+        let denied = save_io_error(ErrorKind::ReadOnlyFilesystem.into());
+        let full = save_io_error(ErrorKind::StorageFull.into());
+        assert_ne!(denied, full);
+        assert_ne!(denied, conflict_message());
+        assert!(save_io_error(std::io::Error::other("sync failed")).contains("sync failed"));
     }
 
     #[test]
