@@ -371,7 +371,13 @@ fn file_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+struct Original {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
 struct TextContent {
+    original: Option<Original>,
     endings: LineEndings,
     text: String,
     writes_bom: bool,
@@ -391,9 +397,18 @@ fn save_error(error: SaveError) -> String {
     }.to_owned()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TextFormat {
-    baseline: std::sync::Mutex<Option<(PathBuf, Vec<u8>)>>,
+    baseline: std::sync::Arc<std::sync::Mutex<Option<Original>>>,
+}
+
+impl TextFormat {
+    // Only the controller's apply callback knows that this read was accepted.
+    // A cancelled or superseded read must not change the next save's baseline.
+    fn accept(&self, mut content: TextContent) -> TextContent {
+        *self.baseline.lock().unwrap() = content.original.take();
+        content
+    }
 }
 
 fn conflict_message() -> String {
@@ -463,21 +478,21 @@ impl DocumentFormat for TextFormat {
             },
         );
         let endings = LineEndings::detect(&text);
-        *self.baseline.lock().unwrap() = Some((file.path().to_owned(), original));
-        Ok((TextContent { text, writes_bom, endings }, metadata))
+        let original = Some(Original { path: file.path().to_owned(), bytes: original });
+        Ok((TextContent { original, text, writes_bom, endings }, metadata))
     }
     fn write(&self, file: &DocumentFile, content: TextContent) -> Result<DocumentMetadata, String> {
         let bytes = content.endings
             .encode(content.text, content.writes_bom, DOCUMENT_LIMIT)
             .map_err(save_error)?;
         let mut previous = self.baseline.lock().unwrap();
-        if let Some((path, expected)) = previous.as_ref()
+        if let Some(Original { path, bytes: expected }) = previous.as_ref()
             && path == file.path()
         {
             check_original(expected, file.read_limited(DOCUMENT_LIMIT))?;
         }
         file.replace_contents(&bytes).map_err(save_io_error)?;
-        *previous = Some((file.path().to_owned(), bytes));
+        *previous = Some(Original { path: file.path().to_owned(), bytes });
         Ok(DocumentMetadata::new(
             file_type_for_path(file.path()),
             if content.writes_bom {
@@ -505,12 +520,13 @@ fn make_document_controller(
     let snapshot_bom = writes_bom.clone();
     let endings = Rc::new(RefCell::new(LineEndings::default()));
     let snapshot_endings = endings.clone();
+    let format = TextFormat::default();
     DocumentController::new_background(
         info,
         None,
         move || revision_editor.revision(),
         DocumentIo::new(
-            TextFormat::default(),
+            format.clone(),
             move || {
                 let endings = snapshot_endings.borrow().clone();
                 let writes_bom = snapshot_bom.get();
@@ -518,9 +534,10 @@ fn make_document_controller(
                 let text = snapshot_editor.with_value(|value| {
                     endings.snapshot(value, breaks, writes_bom, DOCUMENT_LIMIT)
                 }).map_err(save_error)?;
-                Ok(TextContent { text, writes_bom, endings })
+                Ok(TextContent { original: None, text, writes_bom, endings })
             },
             move |content| {
+                let content = format.accept(content);
                 editor.set_value(content.text);
                 writes_bom.set(content.writes_bom);
                 endings.replace(content.endings);
@@ -1306,12 +1323,40 @@ mod tests {
         fs::write(&path, "first").unwrap();
         let format = TextFormat::default();
         let file = DocumentFile::open(&path).unwrap();
-        let (mut draft, _) = format.read(&file).unwrap();
+        let mut draft = format.accept(format.read(&file).unwrap().0);
         draft.text = "local".into();
         fs::write(&path, "other").unwrap();
         assert!(format.write(&file, draft).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "other");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn discarded_open_does_not_disable_conflict_detection_for_the_visible_document() {
+        let root = std::env::temp_dir().join(format!("edit-discarded-read-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, "first").unwrap();
+        fs::write(&b, "second").unwrap();
+        let file = DocumentFile::open(&a).unwrap();
+        let format = TextFormat::default();
+        let worker = format.clone();
+        let mut draft = format.accept(worker.read(&file).unwrap().0);
+        draft.text = "local".into();
+        fs::write(&a, "external").unwrap();
+        // Both opening another file and reloading the visible file may lose
+        // the revision race. Neither result was applied by DocumentController.
+        drop(worker.read(&DocumentFile::open(&b).unwrap()).unwrap());
+        drop(worker.read(&file).unwrap());
+        assert_eq!(worker.write(&file, draft).unwrap_err(), conflict_message());
+        assert_eq!(fs::read(&a).unwrap(), b"external");
+        let mut fresh = format.accept(worker.read(&file).unwrap().0);
+        fresh.text.push_str(" accepted");
+        worker.write(&file, fresh).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"external accepted");
+        assert_eq!(fs::read(&b).unwrap(), b"second");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1333,6 +1378,7 @@ mod tests {
             .write(
                 &DocumentFile::create(&path).unwrap(),
                 TextContent {
+                    original: None,
                     text: "new\ntext".into(),
                     writes_bom: true,
                     endings: LineEndings::default(),
