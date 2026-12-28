@@ -99,6 +99,7 @@ pub struct Recovery {
     worker: std::cell::RefCell<Option<thread::JoinHandle<()>>>,
     last: Cell<Option<(u64, bool)>>,
     restored: Cell<bool>,
+    oversized: Cell<bool>,
 }
 impl Recovery {
     pub fn start(allow_restore: bool) -> Option<(Self, Option<String>)> {
@@ -164,6 +165,7 @@ impl Recovery {
                 worker: std::cell::RefCell::new(Some(worker)),
                 last: Cell::new(None),
                 restored: Cell::new(occupied),
+                oversized: Cell::new(false),
             },
             draft,
         ))
@@ -181,18 +183,24 @@ impl Recovery {
         } else {
             Some(Vec::new())
         };
-        let Some(bytes) = next else {
-            self.queue.failed.store(true, Ordering::Relaxed);
-            return;
-        };
-        self.submit(bytes);
+        // A previous background write can finish after the latest edit.
+        // Its result says nothing about whether the current text fits.
+        self.oversized.set(next.is_none());
+        if let Some(bytes) = next {
+            self.submit(bytes);
+        }
     }
     fn submit(&self, bytes: Vec<u8>) {
         self.queue.pending.lock().unwrap().text = Some(bytes);
         self.queue.wake.notify_one();
     }
     pub fn status(&self, lang: super::Language) -> &'static str {
-        if self.queue.failed.load(Ordering::Relaxed) {
+        if self.oversized.get() {
+            lang.text(
+                "Over 8 MiB · Save manually to keep recent edits",
+                "8 MiBを超えたため自動復元できません。手動で保存してください",
+            )
+        } else if self.queue.failed.load(Ordering::Relaxed) {
             lang.text("Recovery unavailable", "復元用コピーを保存できません")
         } else if self.restored.get() {
             lang.text(
@@ -214,6 +222,40 @@ impl Recovery {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn a_completed_older_checkpoint_cannot_hide_the_size_limit() {
+        use crate::{Language, TextEditorInteractionState};
+        let dir = std::env::temp_dir().join(format!("edit-limit-{}", std::process::id()));
+        // Hold the store's real publication lock so the older write cannot
+        // complete until the current edit has crossed the recovery limit.
+        std::fs::create_dir(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("recovery.lock")).unwrap();
+        lock.lock().unwrap();
+        let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
+        let editor = TextEditorInteractionState::new();
+        // A successful publication clears this earlier failure indicator.
+        session.queue.failed.store(true, Ordering::Relaxed);
+        editor.set_value("first");
+        session.observe(&editor, true);
+        editor.set_value("x".repeat(LIMIT + 1));
+        session.observe(&editor, true);
+        drop(lock);
+        for _ in 0..100 {
+            if !session.queue.failed.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(!session.queue.failed.load(Ordering::Relaxed));
+        assert_eq!(Store(dir.clone()).load().unwrap().unwrap(), b"first");
+        assert!(session.status(Language::Japanese).contains("8 MiB"));
+        editor.set_value("short");
+        session.observe(&editor, true);
+        assert_eq!(session.status(Language::Japanese), "");
+        session.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn killed_writer_recovers_the_last_published_text() {
         const CHILD: &str = "EDIT_RECOVERY_TEST_CHILD";
