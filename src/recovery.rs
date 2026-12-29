@@ -262,16 +262,16 @@ impl Recovery {
                     "下書きの保存を再試行中…",
                 ),
                 Checkpoint::ReadOnly => lang.text(
-                    "Read-only drive · Save As to another drive",
-                    "読み取り専用です。別のドライブに保存してください",
+                    "Read-only drive · Recent edits are not backed up",
+                    "読み取り専用のため、変更は復元用の下書きに残りません",
                 ),
                 Checkpoint::Failed => lang.text(
                     "Draft not saved · Save As to keep changes",
                     "下書きを保存できません。名前を付けて保存してください",
                 ),
                 Checkpoint::Current if self.restored.get() => lang.text(
-                    "Recovered draft · Save As",
-                    "下書きを復元しました。名前を付けて保存してください",
+                    "Draft recovered as an unsaved document",
+                    "下書きを未保存の書類として復元しました",
                 ),
                 Checkpoint::Current => "",
             }

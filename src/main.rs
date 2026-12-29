@@ -440,13 +440,17 @@ fn save_io_error(error: std::io::Error) -> String {
             "The save destination is no longer available. Use Save As to keep your changes.",
             "保存先が見つかりません。「名前を付けて保存」で変更を保存してください。",
         ),
-        ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied => language.text(
+        ErrorKind::ReadOnlyFilesystem => language.text(
+            "This drive is read-only. Closing without saving will lose your changes.",
+            "読み取り専用のため保存できません。保存せずに閉じると変更が失われます。",
+        ),
+        ErrorKind::PermissionDenied => language.text(
             "You cannot write here. Use Save As to choose another location.",
             "この場所には書き込めません。「名前を付けて保存」で別の保存先を選んでください。",
         ),
         ErrorKind::StorageFull => language.text(
-            "The drive is full. Free up space or save to another drive.",
-            "空き容量が足りません。空きを増やすか、別のドライブに保存してください。",
+            "The drive is full. Free up space and try saving again.",
+            "空き容量が足りません。空きを増やしてから、もう一度保存してください。",
         ),
         _ => return format!("{} ({error})", language.text(
             "Could not confirm the save. Keep the document open and save a copy elsewhere.",
@@ -1313,6 +1317,7 @@ mod tests {
         let denied = save_io_error(ErrorKind::ReadOnlyFilesystem.into());
         let full = save_io_error(ErrorKind::StorageFull.into());
         assert_ne!(denied, full);
+        assert_ne!(denied, save_io_error(ErrorKind::PermissionDenied.into()));
         assert_ne!(denied, conflict_message());
         assert!(save_io_error(std::io::Error::other("sync failed")).contains("sync failed"));
     }
