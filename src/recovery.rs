@@ -114,14 +114,14 @@ pub struct Recovery {
     oversized: Cell<bool>,
 }
 impl Recovery {
-    pub fn start(allow_restore: bool) -> Option<(Self, Option<String>)> {
+    pub fn start(allow_restore: bool) -> Result<(Self, Option<String>), io::ErrorKind> {
         #[cfg(target_os = "mochios")]
         let store = Store;
         #[cfg(not(target_os = "mochios"))]
         let store = Store(
-            std::path::PathBuf::from(std::env::var_os("MOCHIOS_PREVIEW_CONFIG_ROOT")?).join("edit"),
+            std::path::PathBuf::from(std::env::var_os("MOCHIOS_PREVIEW_CONFIG_ROOT").ok_or(io::ErrorKind::NotFound)?).join("edit"),
         );
-        Self::open(store, allow_restore).ok()
+        Self::open(store, allow_restore).map_err(|error| error.kind())
     }
     fn open(store: Store, allow_restore: bool) -> io::Result<(Self, Option<String>)> {
         let mut previous = store.load()?;
@@ -288,6 +288,17 @@ impl Recovery {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_draft_is_preserved_and_reported() {
+        let dir = std::env::temp_dir().join(format!("edit-invalid-{}", std::process::id()));
+        let store = Store(dir.clone());
+        assert!(store.swap(None, &[0xff, 0xfe]).unwrap());
+        let error = Recovery::open(Store(dir.clone()), true).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(store.load().unwrap().unwrap(), [0xff, 0xfe]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn busy_checkpoint_retries_without_another_keystroke() {
         check_retry("idle", None, b"last edit");

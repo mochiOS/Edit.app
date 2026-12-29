@@ -19,7 +19,7 @@ use appcore::{localization::Language, prelude::*};
 use preferences::EditorPreferences;
 
 struct EditApp {
-    recovery: Option<Rc<recovery::Recovery>>,
+    recovery: Result<Rc<recovery::Recovery>, std::io::ErrorKind>,
     editor: TextEditorInteractionState,
     document: DocumentController,
     preferences: EditorPreferenceModel,
@@ -131,10 +131,10 @@ impl EditApp {
     fn close_with(&self, action: impl Fn() + 'static) -> bool {
         let recovery = self.recovery.clone();
         let approved = self.document.request_close_with(move || {
-            if let Some(session) = &recovery { session.close(); }
+            if let Ok(session) = &recovery { session.close(); }
             action();
         });
-        if approved && let Some(session) = &self.recovery { session.close(); }
+        if approved && let Ok(session) = &self.recovery { session.close(); }
         approved
     }
 
@@ -588,7 +588,7 @@ impl FindState {
 }
 
 struct EditView {
-    recovery: Option<Rc<recovery::Recovery>>,
+    recovery: Result<Rc<recovery::Recovery>, std::io::ErrorKind>,
     language: Language,
     editor_state: TextEditorInteractionState,
     editor: Rc<TextEditor>,
@@ -651,7 +651,7 @@ impl EditView {
             EditSettingsView::new(preferences.clone(), settings_visible.clone(), language);
         Self {
             language,
-            recovery: None,
+            recovery: Err(std::io::ErrorKind::NotFound),
             editor: Rc::new(
                 TextEditor::with_interaction(editor_state.clone())
                     .placeholder(language.text("Start typing", "ここに入力"))
@@ -755,17 +755,39 @@ impl EditView {
             other => other,
         }
         .to_owned();
-        if let Some(status) = self.document.status() {
+        let edited = self.document.is_edited();
+        let document_status = self.document.status();
+        if let Some(status) = &document_status {
             file_status.push_str("    ");
-            file_status.push_str(&status);
-        } else if self.document.is_edited() {
+            file_status.push_str(status);
+        } else if edited {
             file_status.push_str("    ");
             file_status.push_str(self.language.text("Edited", "編集中"));
         }
-        if self.document.is_edited() {
-            let status = self.recovery.as_ref().map(|r| r.status(self.language))
-                .unwrap_or(self.language.text("Recovery unavailable", "下書きの自動復元は無効です"));
-            if !status.is_empty() { file_status.push_str("    "); file_status.push_str(status); }
+        let warning = match &self.recovery {
+            Err(std::io::ErrorKind::InvalidData) if !edited => self.language.text(
+                "Could not read the previous draft", "前回の下書きを読み込めませんでした",
+            ),
+            Err(std::io::ErrorKind::AlreadyExists) if !edited => "",
+            Err(_) if !edited => self.language.text(
+                "Draft recovery unavailable", "下書きの自動復元を利用できません",
+            ),
+            Err(std::io::ErrorKind::AlreadyExists) => self.language.text(
+                "Another draft is kept · Save manually", "別の下書きを保護中です。手動で保存してください",
+            ),
+            Err(_) => self.language.text(
+                "Recovery unavailable · Save manually", "自動復元できません。手動で保存してください",
+            ),
+            Ok(session) if edited => session.status(self.language),
+            _ => "",
+        };
+        if !warning.is_empty() {
+            if self.recovery.is_err() && document_status.is_none() {
+                file_status = warning.to_owned();
+            } else {
+                file_status.push_str("    ");
+                file_status.push_str(warning);
+            }
         }
         let (lines, characters) = self.editor_state.statistics();
         let character_count = match self.language {
@@ -851,7 +873,7 @@ impl View for EditView {
     }
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        if let Some(session) = &self.recovery {
+        if let Ok(session) = &self.recovery {
             session.observe(&self.editor_state, self.document.is_edited());
         }
         if self.settings_visible.get() {
@@ -1486,8 +1508,12 @@ mod tests {
     }
 
     fn localized_fixture(language: Language) -> EditView {
+        editor_fixture(language, Some("alpha βeta alpha"))
+    }
+
+    fn editor_fixture(language: Language, initial: Option<&str>) -> EditView {
         let editor = TextEditorInteractionState::new();
-        editor.set_value("alpha βeta alpha");
+        if let Some(value) = initial { editor.set_value(value); }
         editor.focus();
         let preferences = EditorPreferences::default();
         let model = EditorPreferenceModel {
@@ -1528,6 +1554,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_draft_is_visible_before_typing() {
+        use appcore::viewkit::draw_command::{DisplayList, DrawCommand};
+        use std::io::ErrorKind;
+        for (language, error, message) in [
+            (Language::English, ErrorKind::InvalidData, "Could not read the previous draft"),
+            (Language::Japanese, ErrorKind::InvalidData, "前回の下書きを読み込めませんでした"),
+            (Language::English, ErrorKind::PermissionDenied, "Draft recovery unavailable"),
+            (Language::Japanese, ErrorKind::Other, "下書きの自動復元を利用できません"),
+        ] {
+            let mut view = editor_fixture(language, None);
+            view.recovery = Err(error);
+            assert!(!view.document.is_edited());
+            for theme in [Theme::LIGHT, Theme::DARK] {
+                let mut text = TextMeasurer::new();
+                let mut list = DisplayList::new();
+                view.paint(Rect::new(0.0, 0.0, 420.0, 600.0),
+                    &mut PaintContext::new(&mut list, &theme, &theme.typography, &mut text));
+                assert!(list.commands().iter().any(|draw| matches!(draw,
+                    DrawCommand::DrawText { command } if command.text == message)));
+            }
+        }
+    }
+
+    #[test]
     fn visible_editor_chrome_follows_the_interface_language() {
         use appcore::viewkit::draw_command::{DisplayList, DrawCommand};
 
@@ -1553,7 +1603,7 @@ mod tests {
         ] {
             let view = localized_fixture(language);
             let mut app = EditApp {
-                recovery: None,
+                recovery: Err(std::io::ErrorKind::NotFound),
                 editor: view.editor_state.clone(),
                 document: view.document.clone(),
                 preferences: view.preferences.clone(),
