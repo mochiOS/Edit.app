@@ -459,20 +459,51 @@ fn save_io_error(error: std::io::Error) -> String {
     }.to_owned()
 }
 
+fn read_error(language: Language, kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::FileTooLarge => language.text(
+            "Choose a file no larger than 64 MiB.",
+            "64 MiB 以下のファイルを選んでください。",
+        ),
+        ErrorKind::OutOfMemory => language.text(
+            "Not enough memory to open this file. Close other applications and try again.",
+            "メモリが不足しています。他のアプリを閉じてからもう一度開いてください。",
+        ),
+        ErrorKind::PermissionDenied => language.text(
+            "You do not have permission to read this file.",
+            "このファイルを読み取る権限がありません。",
+        ),
+        ErrorKind::NotFound => language.text(
+            "The file could not be found. Check its location and try again.",
+            "ファイルが見つかりません。保存場所を確認してください。",
+        ),
+        _ => language.text(
+            "Could not read this file. Check the drive and try again.",
+            "ファイルを読み込めません。ドライブの状態を確認してください。",
+        ),
+    }
+}
+
 impl DocumentFormat for TextFormat {
     type Content = TextContent;
     fn read(&self, file: &DocumentFile) -> Result<(TextContent, DocumentMetadata), String> {
-        // Application limit, not an OS-wide document size specification.
-        let mut bytes = file
-            .read_limited(DOCUMENT_LIMIT)
-            .map_err(|error| error.to_string())?;
-        let original = bytes.clone();
-        let writes_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
-        if writes_bom {
-            bytes.drain(..3);
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| "This file is not valid UTF-8 text.".to_owned())?;
+        let language = Language::current();
+        let original = file.read_limited(DOCUMENT_LIMIT)
+            .map_err(|error| read_error(language, error.kind()))?;
+        // Validate in place before allocating the editor copy. Keep the original
+        // bytes (including any BOM) intact for the next conflict check.
+        let decoded = std::str::from_utf8(&original).map_err(|_| language.text(
+            "Edit opens UTF-8 text. Convert a copy of this file to UTF-8 and try again.",
+            "Edit で開けるのは UTF-8 のテキストです。ファイルのコピーを UTF-8 に変換してください。",
+        ))?;
+        let body = decoded.strip_prefix('\u{feff}');
+        let writes_bom = body.is_some();
+        let body = body.unwrap_or(decoded);
+        let mut text = String::new();
+        text.try_reserve_exact(body.len())
+            .map_err(|_| read_error(language, std::io::ErrorKind::OutOfMemory))?;
+        text.push_str(body);
         let metadata = DocumentMetadata::new(
             file_type_for_path(file.path()),
             if writes_bom {
@@ -481,7 +512,8 @@ impl DocumentFormat for TextFormat {
                 "UTF-8"
             },
         );
-        let endings = LineEndings::detect(&text);
+        let endings = LineEndings::detect(&text)
+            .map_err(|_| read_error(language, std::io::ErrorKind::OutOfMemory))?;
         let original = Some(Original { path: file.path().to_owned(), bytes: original });
         Ok((TextContent { original, text, writes_bom, endings }, metadata))
     }
@@ -756,7 +788,9 @@ impl EditView {
         }
         .to_owned();
         let edited = self.document.is_edited();
-        let document_status = self.document.status();
+        // Failed opens and saves already present their full error in a dialog.
+        // Keep the unsaved state and recovery guidance visible underneath it.
+        let document_status = if edited { None } else { self.document.status() };
         if let Some(status) = &document_status {
             file_status.push_str("    ");
             file_status.push_str(status);
@@ -1299,7 +1333,7 @@ mod tests {
     #[test]
     fn save_limit_counts_encoded_bytes_before_writing() {
         for text in ["a\nb", "a\r\nb", "a\rb", "あ\r\nb\nc"] {
-            let endings = LineEndings::detect(text);
+            let endings = LineEndings::detect(text).unwrap();
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             for bom in [false, true] {
                 let size = text.len() + if bom { 3 } else { 0 };
@@ -1325,8 +1359,29 @@ mod tests {
         assert!(content.writes_bom);
         assert_eq!(metadata.encoding, "UTF-8 with BOM");
         file.replace_contents(&[0xff, 0xfe]).unwrap();
-        assert!(TextFormat::default().read(&file).is_err());
+        let message = TextFormat::default().read(&file).err().unwrap();
+        assert!(message.contains("UTF-8"));
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+        fs::File::options().write(true).open(&path).unwrap()
+            .set_len(DOCUMENT_LIMIT as u64 + 1).unwrap();
+        let message = TextFormat::default().read(&file).err().unwrap();
+        assert!(message.contains("64 MiB"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn opening_errors_identify_the_required_action() {
+        use std::io::ErrorKind::*;
+        for (kind, ja, en) in [
+            (PermissionDenied, "権限", "permission"),
+            (FileTooLarge, "64 MiB", "64 MiB"),
+            (OutOfMemory, "メモリ", "memory"),
+            (NotFound, "保存場所", "location"),
+            (Other, "ドライブ", "drive"),
+        ] {
+            assert!(read_error(Language::Japanese, kind).contains(ja));
+            assert!(read_error(Language::English, kind).contains(en));
+        }
     }
 
     #[test]
@@ -1435,7 +1490,7 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
         }
         fs::remove_file(path).unwrap();
-        let endings = LineEndings::detect("a\r\nb");
+        let endings = LineEndings::detect("a\r\nb").unwrap();
         assert_eq!(endings.encode("a\nb\nc".into(), false, DOCUMENT_LIMIT).unwrap(), b"a\r\nb\r\nc");
     }
 

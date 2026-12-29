@@ -23,9 +23,9 @@ pub(super) enum SaveError {
 }
 
 impl LineEndings {
-    pub(super) fn detect(text: &str) -> Self {
+    pub(super) fn detect(text: &str) -> Result<Self, std::collections::TryReserveError> {
         if !text.contains('\r') {
-            return Self::default();
+            return Ok(Self::default());
         }
         let mut bytes = text.bytes().peekable();
         let breaks = std::iter::from_fn(|| match bytes.find(|b| matches!(b, b'\r' | b'\n'))? {
@@ -40,13 +40,20 @@ impl LineEndings {
                 first = end;
             }
             if first != end || mixed.is_some() {
-                mixed.get_or_insert_with(|| vec![first; i]).push(end);
+                let map = mixed.get_or_insert_with(Vec::new);
+                if map.is_empty() {
+                    map.try_reserve_exact(i + 1)?;
+                    map.resize(i, first);
+                } else {
+                    map.try_reserve(1)?;
+                }
+                map.push(end);
             }
         }
-        Self {
+        Ok(Self {
             first,
             mixed: mixed.map(Arc::new),
-        }
+        })
     }
 
     fn at(&self, index: usize) -> Ending {
@@ -148,7 +155,7 @@ mod tests {
 
     #[test]
     fn large_crlf_snapshot_needs_no_second_document_buffer() {
-        let endings = LineEndings::detect("a\r\n");
+        let endings = LineEndings::detect("a\r\n").unwrap();
         let text = "123456789abcdef\n".repeat(65536);
         let size = text.len() + 65536 + 3;
         let snapshot = endings.snapshot(&text, 65536, true, size).unwrap();
@@ -173,7 +180,7 @@ mod tests {
                 original.push_str(["\r", "\r\n", "\n"][pattern % 3]);
                 pattern /= 3;
             }
-            let endings = LineEndings::detect(&original);
+            let endings = LineEndings::detect(&original).unwrap();
             let normalized = original.replace("\r\n", "\n").replace('\r', "\n");
             // Empty lines can join a CR and an LF into one on-disk break.
             let breaks = normalized.matches('\n').count();
