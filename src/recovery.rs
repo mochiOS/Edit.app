@@ -1,12 +1,10 @@
 //! Recover text as an untitled document. Never persist a file authority or
 //! reopen a pathname. Only the writer of a checkpoint can replace or clear it.
+use appcore::viewkit::dispatch::UiSubscription;
 use std::{
     cell::Cell,
     io,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
@@ -92,13 +90,23 @@ struct Pending {
     text: Option<Vec<u8>>,
     closing: bool,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Checkpoint {
+    #[default]
+    Current,
+    Retrying,
+    ReadOnly,
+    Failed,
+}
+
 #[derive(Default)]
 struct Queue {
     pending: Mutex<Pending>,
     wake: Condvar,
-    failed: AtomicBool,
+    checkpoint: Mutex<Checkpoint>,
 }
 pub struct Recovery {
+    _updates: Option<UiSubscription>,
     queue: Arc<Queue>,
     worker: std::cell::RefCell<Option<thread::JoinHandle<()>>>,
     last: Cell<Option<(u64, bool)>>,
@@ -131,7 +139,15 @@ impl Recovery {
         };
         let queue = Arc::new(Queue::default());
         let q = queue.clone();
+        let updates = UiSubscription::new(|| {}).ok();
+        let notifier = updates.as_ref().map(UiSubscription::notifier);
         let worker = thread::Builder::new().name("draft".into()).spawn(move || {
+            let report = |status| {
+                let previous = std::mem::replace(&mut *q.checkpoint.lock().unwrap(), status);
+                if previous != status && let Some(ui) = &notifier {
+                    ui.notify();
+                }
+            };
             loop {
                 let mut state = q.pending.lock().unwrap();
                 while state.text.is_none() && !state.closing {
@@ -169,14 +185,28 @@ impl Recovery {
                         if !state.closing && state.text.is_none() {
                             state.text = Some(next);
                         }
-                        q.failed.store(true, Ordering::Relaxed);
+                        drop(state);
+                        report(Checkpoint::Retrying);
                         continue;
                     }
-                    let saved = matches!(result, Ok(true));
-                    if saved {
-                        previous = Some(next);
+                    match result {
+                        Ok(true) => {
+                            previous = Some(next);
+                            report(Checkpoint::Current);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                            report(Checkpoint::ReadOnly);
+                        }
+                        _ => report(Checkpoint::Failed),
                     }
-                    q.failed.store(!saved, Ordering::Relaxed);
+                } else if !closing && *q.checkpoint.lock().unwrap() != Checkpoint::Current {
+                    // Undo can return to the last checkpoint. Another window
+                    // may have replaced it while we were waiting for the lock.
+                    if matches!(store.load(), Ok(bytes) if bytes == previous) {
+                        report(Checkpoint::Current);
+                    } else {
+                        report(Checkpoint::Failed);
+                    }
                 }
                 if closing {
                     break;
@@ -185,6 +215,7 @@ impl Recovery {
         })?;
         Ok((
             Self {
+                _updates: updates,
                 queue,
                 worker: std::cell::RefCell::new(Some(worker)),
                 last: Cell::new(None),
@@ -224,15 +255,26 @@ impl Recovery {
                 "Over 8 MiB · Save manually to keep recent edits",
                 "8 MiBを超えたため自動復元できません。手動で保存してください",
             )
-        } else if self.queue.failed.load(Ordering::Relaxed) {
-            lang.text("Recovery unavailable", "復元用コピーを保存できません")
-        } else if self.restored.get() {
-            lang.text(
-                "Recovered draft · Save As",
-                "下書きを復元しました。名前を付けて保存してください",
-            )
         } else {
-            ""
+            match *self.queue.checkpoint.lock().unwrap() {
+                Checkpoint::Retrying => lang.text(
+                    "Retrying draft save…",
+                    "下書きの保存を再試行中…",
+                ),
+                Checkpoint::ReadOnly => lang.text(
+                    "Read-only drive · Save As to another drive",
+                    "読み取り専用です。別のドライブに保存してください",
+                ),
+                Checkpoint::Failed => lang.text(
+                    "Draft not saved · Save As to keep changes",
+                    "下書きを保存できません。名前を付けて保存してください",
+                ),
+                Checkpoint::Current if self.restored.get() => lang.text(
+                    "Recovered draft · Save As",
+                    "下書きを復元しました。名前を付けて保存してください",
+                ),
+                Checkpoint::Current => "",
+            }
         }
     }
     pub fn close(&self) {
@@ -256,6 +298,34 @@ mod tests {
         check_retry("changed", Some(b"newer"), b"newer");
     }
 
+    #[test]
+    fn undo_after_a_failed_write_checks_the_stored_copy_before_clearing_the_warning() {
+        for replaced in [false, true] {
+            let dir = std::env::temp_dir().join(format!("edit-undo-{replaced}-{}", std::process::id()));
+            let store = Store(dir.clone());
+            assert!(store.swap(None, b"saved").unwrap());
+            let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
+            if replaced {
+                assert!(store.swap(Some(b"saved"), b"another window").unwrap());
+            }
+            *session.queue.checkpoint.lock().unwrap() = Checkpoint::Retrying;
+            session.submit(b"saved".to_vec());
+            for _ in 0..100 {
+                if *session.queue.checkpoint.lock().unwrap() != Checkpoint::Retrying {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            let status = *session.queue.checkpoint.lock().unwrap();
+            session.close();
+            assert_eq!(status, if replaced { Checkpoint::Failed } else { Checkpoint::Current });
+            if replaced {
+                assert_eq!(store.load().unwrap().unwrap(), b"another window");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     fn check_retry(case: &str, update: Option<&[u8]>, expected: &[u8]) {
         let dir = std::env::temp_dir().join(format!("edit-busy-{case}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -264,18 +334,18 @@ mod tests {
         let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
         session.submit(b"last edit".to_vec());
         for _ in 0..100 {
-            if session.queue.failed.load(Ordering::Relaxed) {
+            if *session.queue.checkpoint.lock().unwrap() == Checkpoint::Retrying {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
         }
-        assert!(session.queue.failed.load(Ordering::Relaxed));
+        assert!(*session.queue.checkpoint.lock().unwrap() == Checkpoint::Retrying);
         if let Some(bytes) = update {
             session.submit(bytes.to_vec());
         }
         drop(lock);
         for _ in 0..100 {
-            if !session.queue.failed.load(Ordering::Relaxed) {
+            if *session.queue.checkpoint.lock().unwrap() == Checkpoint::Current {
                 break;
             }
             thread::sleep(Duration::from_millis(30));
@@ -298,19 +368,19 @@ mod tests {
         let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
         let editor = TextEditorInteractionState::new();
         // A successful publication clears this earlier failure indicator.
-        session.queue.failed.store(true, Ordering::Relaxed);
+        *session.queue.checkpoint.lock().unwrap() = Checkpoint::Failed;
         editor.set_value("first");
         session.observe(&editor, true);
         editor.set_value("x".repeat(LIMIT + 1));
         session.observe(&editor, true);
         drop(lock);
         for _ in 0..100 {
-            if !session.queue.failed.load(Ordering::Relaxed) {
+            if *session.queue.checkpoint.lock().unwrap() == Checkpoint::Current {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        assert!(!session.queue.failed.load(Ordering::Relaxed));
+        assert!(*session.queue.checkpoint.lock().unwrap() == Checkpoint::Current);
         assert_eq!(Store(dir.clone()).load().unwrap().unwrap(), b"first");
         assert!(session.status(Language::Japanese).contains("8 MiB"));
         editor.set_value("short");
