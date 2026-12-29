@@ -89,6 +89,7 @@ fn busy(result: &io::Result<bool>) -> bool {
 struct Pending {
     text: Option<Vec<u8>>,
     closing: bool,
+    flush: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Checkpoint {
@@ -124,6 +125,14 @@ impl Recovery {
         Self::open(store, allow_restore).map_err(|error| error.kind())
     }
     fn open(store: Store, allow_restore: bool) -> io::Result<(Self, Option<String>)> {
+        Self::open_with_interval(store, allow_restore, Duration::from_millis(450))
+    }
+
+    fn open_with_interval(
+        store: Store,
+        allow_restore: bool,
+        interval: Duration,
+    ) -> io::Result<(Self, Option<String>)> {
         let mut previous = store.load()?;
         let occupied = previous.as_ref().is_some_and(|v| !v.is_empty());
         if occupied && !allow_restore {
@@ -153,13 +162,15 @@ impl Recovery {
                 while state.text.is_none() && !state.closing {
                     state = q.wake.wait(state).unwrap();
                 }
-                if !state.closing {
+                if !state.closing && !state.flush {
                     state = q
                         .wake
-                        .wait_timeout_while(state, Duration::from_millis(450), |s| !s.closing)
+                        .wait_timeout_while(state, interval, |s| !s.closing && !s.flush)
                         .unwrap()
                         .0;
                 }
+                // Consume the flush once. A busy store must still back off.
+                state.flush = false;
                 let closing = state.closing;
                 let next = if closing {
                     Vec::new()
@@ -242,11 +253,16 @@ impl Recovery {
         // Its result says nothing about whether the current text fits.
         self.oversized.set(next.is_none());
         if let Some(bytes) = next {
-            self.submit(bytes);
+            self.submit(bytes, !dirty);
         }
     }
-    fn submit(&self, bytes: Vec<u8>) {
-        self.queue.pending.lock().unwrap().text = Some(bytes);
+    fn submit(&self, bytes: Vec<u8>, flush: bool) {
+        let mut state = self.queue.pending.lock().unwrap();
+        // Retire the old checkpoint without waiting for the typing interval.
+        // A newer edit can supersede the clear and inherits its urgency.
+        state.flush |= flush;
+        state.text = Some(bytes);
+        drop(state);
         self.queue.wake.notify_one();
     }
     pub fn status(&self, lang: super::Language) -> &'static str {
@@ -300,6 +316,39 @@ mod tests {
     }
 
     #[test]
+    fn saving_retires_the_restored_draft_before_the_next_typing_interval() {
+        use super::super::TextEditorInteractionState;
+        let dir = std::env::temp_dir().join(format!("edit-clear-{}", std::process::id()));
+        let store = Store(dir.clone());
+        assert!(store.swap(None, b"restored").unwrap());
+        let (session, draft) = Recovery::open_with_interval(
+            Store(dir.clone()), true, Duration::from_secs(60),
+        ).unwrap();
+        let editor = TextEditorInteractionState::new();
+        editor.set_value(draft.unwrap());
+        session.observe(&editor, true);
+        // Selecting and deleting all text is still an ordinary edit.
+        editor.set_value("");
+        session.observe(&editor, true);
+        {
+            let state = session.queue.pending.lock().unwrap();
+            assert!(!state.flush);
+            assert_eq!(state.text.as_deref(), Some(&[][..]));
+        }
+        editor.set_value("saved contents");
+        session.observe(&editor, true);
+        session.observe(&editor, false);
+        for _ in 0..100 {
+            if store.load().unwrap().unwrap().is_empty() { break; }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let before_close = store.load().unwrap();
+        session.close();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(before_close, Some(Vec::new()));
+    }
+
+    #[test]
     fn busy_checkpoint_retries_without_another_keystroke() {
         check_retry("idle", None, b"last edit");
     }
@@ -320,7 +369,7 @@ mod tests {
                 assert!(store.swap(Some(b"saved"), b"another window").unwrap());
             }
             *session.queue.checkpoint.lock().unwrap() = Checkpoint::Retrying;
-            session.submit(b"saved".to_vec());
+            session.submit(b"saved".to_vec(), false);
             for _ in 0..100 {
                 if *session.queue.checkpoint.lock().unwrap() != Checkpoint::Retrying {
                     break;
@@ -343,7 +392,7 @@ mod tests {
         let lock = std::fs::File::create(dir.join("recovery.lock")).unwrap();
         lock.lock().unwrap();
         let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
-        session.submit(b"last edit".to_vec());
+        session.submit(b"last edit".to_vec(), false);
         for _ in 0..100 {
             if *session.queue.checkpoint.lock().unwrap() == Checkpoint::Retrying {
                 break;
@@ -352,7 +401,7 @@ mod tests {
         }
         assert!(*session.queue.checkpoint.lock().unwrap() == Checkpoint::Retrying);
         if let Some(bytes) = update {
-            session.submit(bytes.to_vec());
+            session.submit(bytes.to_vec(), false);
         }
         drop(lock);
         for _ in 0..100 {
@@ -406,8 +455,8 @@ mod tests {
         const CHILD: &str = "EDIT_RECOVERY_TEST_CHILD";
         if let Some(path) = std::env::var_os(CHILD) {
             let (session, _) = Recovery::open(Store(path.into()), true).unwrap();
-            session.submit("古い".as_bytes().to_vec());
-            session.submit("新しい下書き".as_bytes().to_vec());
+            session.submit("古い".as_bytes().to_vec(), false);
+            session.submit("新しい下書き".as_bytes().to_vec(), false);
             std::thread::sleep(Duration::from_secs(10));
             session.close();
             return;
