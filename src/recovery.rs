@@ -61,7 +61,7 @@ impl Store {
             .truncate(false)
             .mode(0o600)
             .open(self.0.join("recovery.lock"))?;
-        lock.lock()?;
+        lock.try_lock().map_err(io::Error::from)?;
         if self.load()?.as_deref() != expected {
             return Ok(false);
         }
@@ -81,6 +81,10 @@ impl Store {
         }
         result.map(|_| true)
     }
+}
+
+fn busy(result: &io::Result<bool>) -> bool {
+    matches!(result, Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
 }
 
 #[derive(Default)]
@@ -148,7 +152,27 @@ impl Recovery {
                 };
                 drop(state);
                 if previous.as_deref().unwrap_or_default() != next {
-                    let saved = store.swap(previous.as_deref(), &next).unwrap_or(false);
+                    let mut result = store.swap(previous.as_deref(), &next);
+                    if closing {
+                        // Bound shutdown even if another process keeps the lock.
+                        for _ in 0..5 {
+                            if !busy(&result) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                            result = store.swap(previous.as_deref(), &next);
+                        }
+                    } else if busy(&result) {
+                        // Retry on the next checkpoint interval. A newer edit
+                        // (including a clear after save) always wins.
+                        let mut state = q.pending.lock().unwrap();
+                        if !state.closing && state.text.is_none() {
+                            state.text = Some(next);
+                        }
+                        q.failed.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    let saved = matches!(result, Ok(true));
                     if saved {
                         previous = Some(next);
                     }
@@ -222,6 +246,46 @@ impl Recovery {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_checkpoint_retries_without_another_keystroke() {
+        check_retry("idle", None, b"last edit");
+    }
+
+    #[test]
+    fn newer_text_supersedes_a_busy_checkpoint() {
+        check_retry("changed", Some(b"newer"), b"newer");
+    }
+
+    fn check_retry(case: &str, update: Option<&[u8]>, expected: &[u8]) {
+        let dir = std::env::temp_dir().join(format!("edit-busy-{case}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join("recovery.lock")).unwrap();
+        lock.lock().unwrap();
+        let (session, _) = Recovery::open(Store(dir.clone()), true).unwrap();
+        session.submit(b"last edit".to_vec());
+        for _ in 0..100 {
+            if session.queue.failed.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(session.queue.failed.load(Ordering::Relaxed));
+        if let Some(bytes) = update {
+            session.submit(bytes.to_vec());
+        }
+        drop(lock);
+        for _ in 0..100 {
+            if !session.queue.failed.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let saved = Store(dir.clone()).load().unwrap();
+        session.close();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(saved.as_deref(), Some(expected));
+    }
+
     #[test]
     fn a_completed_older_checkpoint_cannot_hide_the_size_limit() {
         use crate::{Language, TextEditorInteractionState};
